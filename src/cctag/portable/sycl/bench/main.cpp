@@ -21,6 +21,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -51,25 +52,17 @@ constexpr std::size_t warmup = 3;
 int main(int argc, char** argv) {
     std::string stage_name = "pyramid";
     std::string image_path;
-    std::string level_arg = "0";
     std::size_t batch = 100;
     std::size_t samples = 20;
     std::string out_path;
 
     CLI::App app(
-        "Times one stage of the portable SYCL pipeline. ACPP_VISIBILITY_MASK=cuda|omp picks the "
-        "device.",
+        "Times one stage of the portable SYCL pipeline on every level. "
+        "ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
         "cctag-portable-bench"
     );
     app.add_option("--stage", stage_name)->check(CLI::IsMember(stage_names))->capture_default_str();
     app.add_option("--image", image_path, "Image to load as gray")->required();
-    app.add_option(
-           "--level",
-           level_arg,
-           "Level to run the stage on, or all. For pyramid, the level downsampled into the next"
-    )
-        ->check(CLI::IsMember({"all"}) | CLI::NonNegativeNumber)
-        ->capture_default_str();
     app.add_option("--batch", batch, "Calls per timed batch")
         ->check(CLI::PositiveNumber)
         ->capture_default_str();
@@ -81,21 +74,6 @@ int main(int argc, char** argv) {
 
     const Stage stage = stage_names.at(stage_name);
 
-    // The pyramid's last level is not downsampled
-    const std::uint32_t sources = stage == Stage::pyramid ? level_count - 1 : level_count;
-    std::vector<std::uint32_t> selected;
-    if (level_arg == "all") {
-        for (std::uint32_t i = 0; i < sources; ++i) {
-            selected.push_back(i);
-        }
-    } else {
-        selected.push_back(std::stoul(level_arg));
-    }
-    if (selected.back() >= sources) {
-        std::cerr << "--level must be all or below " << sources << "\n";
-        return 1;
-    }
-
     const cv::Mat image = cv::imread(image_path, cv::IMREAD_GRAYSCALE);
     if (image.empty()) {
         std::cerr << "cannot read " << image_path << "\n";
@@ -104,6 +82,22 @@ int main(int argc, char** argv) {
 
     sycl::queue queue{sycl::property::queue::in_order{}};
     const auto device = queue.get_device().get_info<sycl::info::device::name>();
+
+    // Device time comes from empty operations before and after a batch. They are on their own
+    // queue, since profiling on the stage queue slows down every launch
+    sycl::queue clock{
+        queue.get_context(),
+        queue.get_device(),
+        {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+    };
+    const auto nothing = [](sycl::interop_handle&) {};
+    // An empty operation that runs after an event of the other queue
+    const auto mark = [&](sycl::queue& on, const sycl::event& after) {
+        return on.submit([&](sycl::handler& handler) {
+            handler.depends_on(after);
+            handler.AdaptiveCpp_enqueue_custom_operation(nothing);
+        });
+    };
 
     std::vector<Level> levels;
     std::uint32_t width = image.cols;
@@ -133,51 +127,70 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The timed stage on every level, as run() does
     const auto call = [&] {
-        for (const auto i : selected) {
-            switch (stage) {
-                case Stage::pyramid:
-                    cctag::portable::downsample(queue, levels[i], levels[i + 1]);
-                    break;
-                case Stage::gradient:
-                    cctag::portable::gradient(queue, levels[i], intermediate);
-                    break;
-                case Stage::suppress:
-                    cctag::portable::suppress(queue, levels[i], canny_low, canny_high);
-                    break;
-            }
+        switch (stage) {
+            case Stage::pyramid:
+                for (std::size_t i = 1; i < levels.size(); ++i) {
+                    cctag::portable::downsample(queue, levels[i - 1], levels[i]);
+                }
+                break;
+            case Stage::gradient:
+                for (const auto& level : levels) {
+                    cctag::portable::gradient(queue, level, intermediate);
+                }
+                break;
+            case Stage::suppress:
+                for (const auto& level : levels) {
+                    cctag::portable::suppress(queue, level, canny_low, canny_high);
+                }
+                break;
         }
     };
 
+    // Time per call. Device time is from the first launch starting to the last one finishing, so it
+    // includes the gaps between launches
     std::vector<double> ns;
+    std::vector<double> device_ns;
     for (std::size_t sample = 0; sample < warmup + samples; ++sample) {
         queue.wait();
         const auto start = std::chrono::steady_clock::now();
 
+        auto begin = clock.AdaptiveCpp_enqueue_custom_operation(nothing);
+        mark(queue, begin);
         for (std::size_t k = 0; k < batch; ++k) {
             call();
         }
-        queue.wait();
+        auto end = mark(clock, queue.AdaptiveCpp_enqueue_custom_operation(nothing));
+        end.wait();
 
         const std::chrono::duration<double, std::nano> elapsed =
             std::chrono::steady_clock::now() - start;
+        const auto device_elapsed =
+            end.get_profiling_info<sycl::info::event_profiling::command_start>()
+            - begin.get_profiling_info<sycl::info::event_profiling::command_end>();
 
         if (sample >= warmup) {
             ns.push_back(elapsed.count() / batch);
+            device_ns.push_back(double(device_elapsed) / batch);
         }
     }
 
-    auto sorted = ns;
-    std::sort(sorted.begin(), sorted.end());
-    const double median_ns = sorted[(sorted.size() + 1) / 2 - 1];
-    const double min_ns = sorted.front();
+    const auto median_and_min = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return std::pair{values[(values.size() + 1) / 2 - 1], values.front()};
+    };
+    const auto [median_ns, min_ns] = median_and_min(ns);
+    const auto [device_median_ns, device_min_ns] = median_and_min(device_ns);
 
     std::printf(
-        "%s level %s: median %.2f us, min %.2f us per call, %zu x %zu calls on %s\n",
+        "%s: median %.2f us, min %.2f us per call (device median %.2f us, min %.2f us), "
+        "%zu x %zu calls on %s\n",
         stage_name.c_str(),
-        level_arg.c_str(),
         median_ns * 1e-3,
         min_ns * 1e-3,
+        device_median_ns * 1e-3,
+        device_min_ns * 1e-3,
         samples,
         batch,
         device.c_str()
@@ -193,7 +206,6 @@ int main(int argc, char** argv) {
                    {"width", image.cols},
                    {"height", image.rows},
                    {"levels", level_count},
-                   {"level", level_arg},
                    {"device", device},
                    {"batch", batch},
                    {"samples", samples},
@@ -202,11 +214,15 @@ int main(int argc, char** argv) {
             << "\n";
 
         for (std::size_t i = 0; i < ns.size(); ++i) {
-            out << Json{{"type", "sample"}, {"sample", i}, {"ns", ns[i]}}.dump() << "\n";
+            out
+                << Json{{"type", "sample"}, {"sample", i}, {"ns", ns[i]}, {"device_ns", device_ns[i]}}
+                       .dump()
+                << "\n";
         }
 
         out
-            << Json{{"type", "summary"}, {"median_ns", median_ns}, {"min_ns", min_ns}}.dump()
+            << Json{{"type", "summary"}, {"median_ns", median_ns}, {"min_ns", min_ns}, {"device_median_ns", device_median_ns}, {"device_min_ns", device_min_ns}}
+                   .dump()
             << "\n";
     }
 }
