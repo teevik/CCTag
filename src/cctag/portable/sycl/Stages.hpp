@@ -53,7 +53,12 @@ struct Level {
     std::uint8_t* source;
     std::int16_t* dx;
     std::int16_t* dy;
+    /// Part of the map of the whole frame, which holds every level one after another
     Mark* map;
+    /// Part of the union-find forest of the whole frame, used by hysteresis
+    std::int32_t* parent;
+    /// The frame index of the first pixel, its index in the map and forest of the whole frame
+    std::uint32_t first;
 
     /// The number of pixels
     std::size_t size() const {
@@ -71,6 +76,9 @@ struct Level {
     }
     Plane<Mark> map_plane() const {
         return {map, width, height};
+    }
+    Plane<std::int32_t> parent_plane() const {
+        return {parent, width, height};
     }
 };
 

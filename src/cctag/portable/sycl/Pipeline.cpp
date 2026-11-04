@@ -28,6 +28,10 @@ struct Pipeline {
     std::vector<Level> levels;
     /// Temporary image the size of level 0, can be reused between passes
     float* intermediate = nullptr;
+    /// The edge maps of every level, one after another
+    Mark* maps = nullptr;
+    /// The union-find forests of every level, one after another
+    std::int32_t* parents = nullptr;
 };
 
 namespace {
@@ -39,12 +43,15 @@ void release(Pipeline& pipeline) {
         sycl::free(level.source, pipeline.queue);
         sycl::free(level.dx, pipeline.queue);
         sycl::free(level.dy, pipeline.queue);
-        sycl::free(level.map, pipeline.queue);
     }
     pipeline.levels.clear();
 
     sycl::free(pipeline.intermediate, pipeline.queue);
     pipeline.intermediate = nullptr;
+    sycl::free(pipeline.maps, pipeline.queue);
+    pipeline.maps = nullptr;
+    sycl::free(pipeline.parents, pipeline.queue);
+    pipeline.parents = nullptr;
 }
 
 void allocate(Pipeline& pipeline, std::uint32_t width, std::uint32_t height, std::uint32_t count) {
@@ -61,6 +68,15 @@ void allocate(Pipeline& pipeline, std::uint32_t width, std::uint32_t height, std
 
     pipeline.intermediate = sycl::malloc_device<float>(std::size_t(width) * height, pipeline.queue);
 
+    // Hysteresis runs on every level at once, so the maps and forests are one buffer each
+    std::size_t frame_size = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        frame_size += std::size_t(width >> i) * (height >> i);
+    }
+    pipeline.maps = sycl::malloc_device<Mark>(frame_size, pipeline.queue);
+    pipeline.parents = sycl::malloc_device<std::int32_t>(frame_size, pipeline.queue);
+
+    std::uint32_t first = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto size = std::size_t(width) * height;
 
@@ -71,10 +87,13 @@ void allocate(Pipeline& pipeline, std::uint32_t width, std::uint32_t height, std
                 .source = sycl::malloc_device<std::uint8_t>(size, pipeline.queue),
                 .dx = sycl::malloc_device<std::int16_t>(size, pipeline.queue),
                 .dy = sycl::malloc_device<std::int16_t>(size, pipeline.queue),
-                .map = sycl::malloc_device<Mark>(size, pipeline.queue)
+                .map = pipeline.maps + first,
+                .parent = pipeline.parents + first,
+                .first = first
             }
         );
 
+        first += size;
         width /= 2;
         height /= 2;
     }

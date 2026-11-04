@@ -99,9 +99,18 @@ int main(int argc, char** argv) {
         });
     };
 
+    // The maps and forests are one buffer each, as in Pipeline.cpp
+    std::size_t frame_size = 0;
+    for (std::uint32_t i = 0; i < level_count; ++i) {
+        frame_size += std::size_t(image.cols >> i) * (image.rows >> i);
+    }
+    auto* maps = sycl::malloc_device<Mark>(frame_size, queue);
+    auto* parents = sycl::malloc_device<std::int32_t>(frame_size, queue);
+
     std::vector<Level> levels;
     std::uint32_t width = image.cols;
     std::uint32_t height = image.rows;
+    std::uint32_t first = 0;
     for (std::uint32_t i = 0; i < level_count; ++i, width /= 2, height /= 2) {
         const auto size = std::size_t(width) * height;
         levels.push_back(
@@ -110,8 +119,11 @@ int main(int argc, char** argv) {
              sycl::malloc_device<std::uint8_t>(size, queue),
              sycl::malloc_device<std::int16_t>(size, queue),
              sycl::malloc_device<std::int16_t>(size, queue),
-             sycl::malloc_device<Mark>(size, queue)}
+             maps + first,
+             parents + first,
+             first}
         );
+        first += size;
     }
     auto* intermediate = sycl::malloc_device<float>(std::size_t(image.cols) * image.rows, queue);
 
