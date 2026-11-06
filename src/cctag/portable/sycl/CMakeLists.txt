@@ -6,7 +6,8 @@ set(CCTAG_PORTABLE_SYCL_SOURCES
     Pipeline.cpp
     01_Pyramid.cpp
     02_Gradient.cpp
-    03_Suppress.cpp)
+    03_Suppress.cpp
+    04_Hysteresis.cpp)
 add_library(cctag_portable OBJECT ${CCTAG_PORTABLE_SYCL_SOURCES})
 set_target_properties(cctag_portable PROPERTIES
     CXX_STANDARD 23

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace cctag {
 namespace portable {
@@ -90,6 +91,9 @@ void gradient(sycl::queue& queue, const Level& level, float* scratch);
 
 /// 03: Canny non-maximum suppression and double thresholding
 void suppress(sycl::queue& queue, const Level& level, float low, float high);
+
+/// 04: Canny hysteresis on every level of the frame at once
+void hysteresis(sycl::queue& queue, std::span<const Level> levels);
 
 } // namespace portable
 } // namespace cctag

@@ -148,6 +148,10 @@ void run(
     }
 }
 
+void hysteresis(Pipeline& pipeline) {
+    hysteresis(pipeline.queue, pipeline.levels);
+}
+
 void download_source(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst) {
     const Level& src = pipeline.levels[level];
     pipeline.queue.memcpy(dst, src.source, src.size()).wait();

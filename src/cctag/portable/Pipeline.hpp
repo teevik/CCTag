@@ -37,6 +37,9 @@ void run(
     float canny_thr_high
 );
 
+/// Runs hysteresis on every level
+void hysteresis(Pipeline& pipeline);
+
 /// Copies the source image of a level into host memory
 void download_source(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst);
 

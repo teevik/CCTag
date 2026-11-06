@@ -90,31 +90,6 @@ struct HostLevel {
     cv::Mat edges;
 };
 
-// TODO: temporary until hysteresis is ported to SYCL
-void hysteresis(cv::Mat& map) {
-    const std::ptrdiff_t width = map.cols;
-    Mark* marks = map.ptr<Mark>();
-    std::vector<std::ptrdiff_t> stack;
-    for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(map.total()); ++i) {
-        if (marks[i] == Mark::strong) {
-            stack.push_back(i);
-        }
-    }
-    while (!stack.empty()) {
-        const std::ptrdiff_t i = stack.back();
-        stack.pop_back();
-        for (std::ptrdiff_t v = -1; v <= 1; ++v) {
-            for (std::ptrdiff_t u = -1; u <= 1; ++u) {
-                const std::ptrdiff_t j = i + v * width + u;
-                if (marks[j] == Mark::weak) {
-                    marks[j] = Mark::strong;
-                    stack.push_back(j);
-                }
-            }
-        }
-    }
-}
-
 } // namespace
 
 void detect(
@@ -150,7 +125,19 @@ void detect(
         params._cannyThrLow,
         params._cannyThrHigh);
 
-    // TODO: Hysteresis and thinning in SYCL
+    // Hysteresis overwrites the maps, so the probe downloads them from suppress first
+    std::vector<cv::Mat> suppressed;
+    if (probe) {
+        int width = gray_src.cols;
+        int height = gray_src.rows;
+        for (int i = 0; i < level_count; ++i, width /= 2, height /= 2) {
+            suppressed.emplace_back(height, width, CV_8UC1);
+            download_map(pipe, i, suppressed.back().ptr<Mark>());
+        }
+    }
+    hysteresis(pipe);
+
+    // TODO: Thinning in SYCL
     std::vector<HostLevel> levels;
     int width = gray_src.cols;
     int height = gray_src.rows;
@@ -169,10 +156,7 @@ void detect(
         if (probe) {
             probe->pyramid(i, plane(level.src));
             probe->gradient(i, plane(level.dx), plane(level.dy));
-            probe->stage("suppress", i, plane(map));
-        }
-        hysteresis(map);
-        if (probe) {
+            probe->stage("suppress", i, plane(suppressed[i]));
             probe->stage("hysteresis", i, plane(map));
         }
         level.edges = map == int(Mark::strong);
