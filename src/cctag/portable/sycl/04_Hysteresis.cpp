@@ -54,14 +54,13 @@ Position locate(const Layout& layout, int i) {
 // 8-connected to a strong pixel through weak pixels.
 // Uses union-find algorithm from Bolelli et al. (2024):
 // - Every edge pixel is a node, and `parent` holds the frame index of its parent
-// - A root is its own parent
+// - A root is its own parent, which suppress has made every edge pixel
 // - A parent ranks before its children: strong before weak, then the lower frame index. So the
 //   root of a tree is strong if any pixel of the tree is
 // Passes:
-// 1. Make every pixel its own root
-// 2. Unite every edge pixel with its edge neighbours, so connected pixels end up in one tree
-// 3. Give every weak pixel the mark of its root
-// Every step is one launch for all levels.
+// 1. Unite every edge pixel with its edge neighbours, so connected pixels end up in one tree
+// 2. Give every weak pixel the mark of its root
+// Both steps are one launch for all levels.
 void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
     if (levels.size() > max_levels) {
         throw std::invalid_argument("hysteresis: more pyramid levels than max_levels");
@@ -126,13 +125,7 @@ void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
         }
     };
 
-    // Pass 1: Every pixel starts as its own root
-    queue.parallel_for(sycl::range<1>(size), [=](sycl::id<1> id) {
-        const int i = id[0];
-        parent[i] = i;
-    });
-
-    // Pass 2: Groups weak/strong pixels in unions
+    // Pass 1: Groups weak/strong pixels in unions
     queue.parallel_for(sycl::range<1>(size), [=](sycl::id<1> id) {
         const int i = id[0];
         if (map[i] == Mark::none) {
@@ -158,7 +151,7 @@ void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
         }
     });
 
-    // Pass 3: changes weak pixels to be strong if their root is strong
+    // Pass 2: changes weak pixels to be strong if their root is strong
     queue.parallel_for(sycl::range<1>(size), [=](sycl::id<1> id) {
         const int i = id[0];
 

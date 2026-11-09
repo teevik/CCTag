@@ -32,6 +32,8 @@ struct Direction {
 //   - Isn't a local maximum
 // - `weak` if local maximum and `low < magnitude <= high`
 // - `strong` if local maximum and `magnitude > high`
+// Weak and strong pixels also become their own root in `level.parent`, which saves hysteresis a
+// launch
 void suppress(sycl::queue& queue, const Level& level, float low, float high) {
     const int width = level.width;
     const int height = level.height;
@@ -39,6 +41,8 @@ void suppress(sycl::queue& queue, const Level& level, float low, float high) {
     const auto dx = level.dx_plane();
     const auto dy = level.dy_plane();
     const auto map = level.map_plane();
+    const auto parent = level.parent_plane();
+    const int first = level.first;
 
     const auto magnitude_at = [=](int i) -> int {
         const int gx = dx[i];
@@ -91,6 +95,7 @@ void suppress(sycl::queue& queue, const Level& level, float low, float high) {
         }
 
         map[i] = magnitude > high ? Mark::strong : Mark::weak;
+        parent[i] = first + i;
     });
 }
 
