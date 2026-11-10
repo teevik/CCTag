@@ -33,13 +33,15 @@ using Json = nlohmann::ordered_json;
 enum class Stage {
     pyramid,
     gradient,
-    suppress
+    suppress,
+    hysteresis
 };
 
 const std::map<std::string, Stage> stage_names = {
     {"pyramid", Stage::pyramid},
     {"gradient", Stage::gradient},
     {"suppress", Stage::suppress},
+    {"hysteresis", Stage::hysteresis},
 };
 
 constexpr float canny_low = 0.01f * 256;
@@ -57,8 +59,8 @@ int main(int argc, char** argv) {
     std::string out_path;
 
     CLI::App app(
-        "Times one stage of the portable SYCL pipeline on every level. "
-        "ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
+        "Times one stage of the portable SYCL pipeline on every level. Hysteresis overwrites its "
+        "input, so its time includes suppress. ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
         "cctag-portable-bench"
     );
     app.add_option("--stage", stage_name)->check(CLI::IsMember(stage_names))->capture_default_str();
@@ -133,7 +135,7 @@ int main(int argc, char** argv) {
         cctag::portable::downsample(queue, levels[i - 1], levels[i]);
     }
 
-    if (stage == Stage::suppress) {
+    if (stage == Stage::suppress || stage == Stage::hysteresis) {
         for (const auto& level : levels) {
             cctag::portable::gradient(queue, level, intermediate);
         }
@@ -153,8 +155,12 @@ int main(int argc, char** argv) {
                 }
                 break;
             case Stage::suppress:
+            case Stage::hysteresis:
                 for (const auto& level : levels) {
                     cctag::portable::suppress(queue, level, canny_low, canny_high);
+                }
+                if (stage == Stage::hysteresis) {
+                    cctag::portable::hysteresis(queue, levels);
                 }
                 break;
         }
