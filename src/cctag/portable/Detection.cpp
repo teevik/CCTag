@@ -160,7 +160,8 @@ void detect(
             probe->stage("hysteresis", i, plane(map));
         }
         level.edges = map == int(Mark::strong);
-        cv::Mat temp(height, width, CV_8UC1);
+        // thin reads the border of temp but never writes it
+        cv::Mat temp = cv::Mat::zeros(height, width, CV_8UC1);
         thin(level.edges, temp);
         if (probe) {
             probe->edges(i, plane(level.edges));
