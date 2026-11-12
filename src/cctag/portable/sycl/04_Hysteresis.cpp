@@ -5,6 +5,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <cctag/portable/Label.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 #include <stdexcept>
@@ -62,6 +63,7 @@ Position locate(const Layout& layout, int i) {
 // 2. Give every weak pixel the mark of its root
 // Both steps are one launch for all levels.
 void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
+    const Label label("hysteresis");
     if (levels.size() > max_levels) {
         throw std::invalid_argument("hysteresis: more pyramid levels than max_levels");
     }

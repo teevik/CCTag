@@ -5,6 +5,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <cctag/portable/Label.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 namespace cctag {
@@ -12,6 +13,7 @@ namespace portable {
 
 // Downsamples by averaging every 2x2 block
 void downsample(sycl::queue& queue, const Level& source_level, const Level& destination_level) {
+    const Label label("pyramid");
     const auto src = source_level.source_plane();
     const auto dest = destination_level.source_plane();
 

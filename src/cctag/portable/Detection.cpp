@@ -16,6 +16,7 @@
 #include <cctag/Vote.hpp>
 #include <cctag/filter/thinning.hpp>
 #include <cctag/portable/Detection.hpp>
+#include <cctag/portable/Label.hpp>
 #include <cctag/portable/Pipeline.hpp>
 
 #include <algorithm>
@@ -101,6 +102,7 @@ void detect(
     const CCTagMarkersBank* bank,
     Probe* probe
 ) {
+    const Label frame_label("frame");
     Pipeline& pipe = pipeline(pipe_id);
 
     std::unique_ptr<CCTagMarkersBank> default_bank;
@@ -142,6 +144,7 @@ void detect(
     int width = gray_src.cols;
     int height = gray_src.rows;
     for (int i = 0; i < level_count; ++i) {
+        const Label label("download and thin");
         levels.push_back(
             {cv::Mat(height, width, CV_8UC1),
              cv::Mat(height, width, CV_16SC1),
@@ -179,6 +182,7 @@ void detect(
     // TODO: Detect edges in SYCL
     CCTag::List found;
     for (int i = level_count - 1; i >= 0; --i) {
+        const Label label("vote and detect");
         const HostLevel& level = levels[i];
         EdgePointCollection& edge_collection = *edge_collections[i];
 
@@ -217,6 +221,7 @@ void detect(
 
     // TODO: Identify markers in SYCL
     if (params._doIdentification) {
+        const Label label("identify");
         const cv::Mat& src = levels[0].src;
         std::vector<std::vector<ImageCut>> v_selected_cuts(found.size());
         std::vector<int> detected(found.size(), -1);

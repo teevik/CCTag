@@ -5,6 +5,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <cctag/portable/Label.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 #include <array>
@@ -103,6 +104,7 @@ void filter_rows(
 } // namespace
 
 void gradient(sycl::queue& queue, const Level& level, float* scratch) {
+    const Label label("gradient");
     const auto intermediate = Plane<float>{scratch, level.width, level.height};
 
     filter_columns(queue, level.source_plane(), gauss, intermediate);

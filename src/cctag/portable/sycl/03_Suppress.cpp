@@ -5,6 +5,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <cctag/portable/Label.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 namespace cctag {
@@ -35,6 +36,7 @@ struct Direction {
 // Weak and strong pixels also become their own root in `level.parent`, which saves hysteresis a
 // launch
 void suppress(sycl::queue& queue, const Level& level, float low, float high) {
+    const Label label("suppress");
     const int width = level.width;
     const int height = level.height;
 
