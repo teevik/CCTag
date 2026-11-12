@@ -6,6 +6,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 // Times one stage of the portable pipeline in isolation
+#include <cctag/portable/CenterSearch.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 #include <CLI/CLI.hpp>
@@ -26,6 +27,8 @@
 
 namespace {
 
+using cctag::portable::CenterResult;
+using cctag::portable::CenterSearch;
 using cctag::portable::Level;
 using cctag::portable::Mark;
 using Json = nlohmann::ordered_json;
@@ -34,7 +37,8 @@ enum class Stage {
     pyramid,
     gradient,
     suppress,
-    hysteresis
+    hysteresis,
+    center
 };
 
 const std::map<std::string, Stage> stage_names = {
@@ -42,6 +46,7 @@ const std::map<std::string, Stage> stage_names = {
     {"gradient", Stage::gradient},
     {"suppress", Stage::suppress},
     {"hysteresis", Stage::hysteresis},
+    {"center", Stage::center},
 };
 
 constexpr float canny_low = 0.01f * 256;
@@ -57,10 +62,12 @@ int main(int argc, char** argv) {
     std::size_t batch = 100;
     std::size_t samples = 20;
     std::string out_path;
+    std::string searches_path;
 
     CLI::App app(
         "Times one stage of the portable SYCL pipeline on every level. Hysteresis overwrites its "
-        "input, so its time includes suppress. ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
+        "input, so its time includes suppress. Center runs on level 0 for the candidates in "
+        "--searches. ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
         "cctag-portable-bench"
     );
     app.add_option("--stage", stage_name)->check(CLI::IsMember(stage_names))->capture_default_str();
@@ -72,6 +79,12 @@ int main(int argc, char** argv) {
         ->check(CLI::PositiveNumber)
         ->capture_default_str();
     app.add_option("--out", out_path, "JSON Lines output");
+    app.add_option(
+        "--searches",
+        searches_path,
+        "The candidates of center: CenterSearch structs one after another, as the detector writes "
+        "them to the file CCTAG_PORTABLE_CENTER_DUMP names"
+    );
     CLI11_PARSE(app, argc, argv);
 
     const Stage stage = stage_names.at(stage_name);
@@ -141,6 +154,41 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The candidates of one frame, in device memory as Pipeline.cpp has them
+    std::vector<CenterSearch> searches;
+    if (stage == Stage::center) {
+        std::ifstream in(searches_path, std::ios::binary | std::ios::ate);
+        if (in && in.tellg() % sizeof(CenterSearch) == 0) {
+            searches.resize(std::size_t(in.tellg()) / sizeof(CenterSearch));
+            in.seekg(0);
+            in.read(
+                reinterpret_cast<char*>(searches.data()),
+                searches.size() * sizeof(CenterSearch)
+            );
+        }
+        if (searches.empty()) {
+            std::cerr << "no candidates in --searches " << searches_path << "\n";
+            return 1;
+        }
+        // The file is raw structs, so one written before CenterSearch changed reads as garbage
+        for (const CenterSearch& search : searches) {
+            if (search.cut_count < 0
+                || search.cut_count > cctag::portable::max_cuts
+                || search.sample_count < 2
+                || search.sample_count > cctag::portable::max_samples
+                || search.grid_size != searches[0].grid_size
+                || search.grid_size < 3
+                || search.grid_size > cctag::portable::max_grid_size) {
+                std::cerr << "--searches " << searches_path << " is stale, write it again\n";
+                return 1;
+            }
+        }
+    }
+    const int search_count = searches.size();
+    auto* device_searches = sycl::malloc_device<CenterSearch>(searches.size(), queue);
+    auto* device_results = sycl::malloc_device<CenterResult>(searches.size(), queue);
+    queue.memcpy(device_searches, searches.data(), searches.size() * sizeof(CenterSearch));
+
     // The timed stage on every level, as run() does
     const auto call = [&] {
         switch (stage) {
@@ -162,6 +210,16 @@ int main(int argc, char** argv) {
                 if (stage == Stage::hysteresis) {
                     cctag::portable::hysteresis(queue, levels);
                 }
+                break;
+            case Stage::center:
+                cctag::portable::search_centers(
+                    queue,
+                    levels[0],
+                    device_searches,
+                    device_results,
+                    search_count,
+                    searches[0].grid_size
+                );
                 break;
         }
     };
@@ -201,9 +259,11 @@ int main(int argc, char** argv) {
     const auto [median_ns, min_ns] = median_and_min(ns);
     const auto [device_median_ns, device_min_ns] = median_and_min(device_ns);
 
+    const std::string candidates =
+        stage == Stage::center ? ", " + std::to_string(search_count) + " candidates" : "";
     std::printf(
         "%s: median %.2f us, min %.2f us per call (device median %.2f us, min %.2f us), "
-        "%zu x %zu calls on %s\n",
+        "%zu x %zu calls on %s%s\n",
         stage_name.c_str(),
         median_ns * 1e-3,
         min_ns * 1e-3,
@@ -211,7 +271,8 @@ int main(int argc, char** argv) {
         device_min_ns * 1e-3,
         samples,
         batch,
-        device.c_str()
+        device.c_str(),
+        candidates.c_str()
     );
 
     if (!out_path.empty()) {
@@ -227,7 +288,8 @@ int main(int argc, char** argv) {
                    {"device", device},
                    {"batch", batch},
                    {"samples", samples},
-                   {"warmup", warmup}
+                   {"warmup", warmup},
+                   {"candidates", search_count}
                }.dump()
             << "\n";
 

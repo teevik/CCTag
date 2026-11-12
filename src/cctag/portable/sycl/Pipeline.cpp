@@ -5,6 +5,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <cctag/portable/CenterSearch.hpp>
 #include <cctag/portable/Pipeline.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
@@ -32,6 +33,10 @@ struct Pipeline {
     Mark* maps = nullptr;
     /// The union-find forests of every level, one after another
     std::int32_t* parents = nullptr;
+    /// The inputs and results of the center search, room for `center_capacity` candidates
+    CenterSearch* searches = nullptr;
+    CenterResult* results = nullptr;
+    std::size_t center_capacity = 0;
 };
 
 namespace {
@@ -52,6 +57,11 @@ void release(Pipeline& pipeline) {
     pipeline.maps = nullptr;
     sycl::free(pipeline.parents, pipeline.queue);
     pipeline.parents = nullptr;
+    sycl::free(pipeline.searches, pipeline.queue);
+    pipeline.searches = nullptr;
+    sycl::free(pipeline.results, pipeline.queue);
+    pipeline.results = nullptr;
+    pipeline.center_capacity = 0;
 }
 
 void allocate(Pipeline& pipeline, std::uint32_t width, std::uint32_t height, std::uint32_t count) {
@@ -150,6 +160,38 @@ void run(
 
 void hysteresis(Pipeline& pipeline) {
     hysteresis(pipeline.queue, pipeline.levels);
+}
+
+void search_centers(
+    Pipeline& pipeline,
+    const CenterSearch* searches,
+    CenterResult* results,
+    std::size_t count
+) {
+    if (count == 0) {
+        return;
+    }
+
+    auto& queue = pipeline.queue;
+    // Grows with the most candidates a frame has had
+    if (count > pipeline.center_capacity) {
+        sycl::free(pipeline.searches, queue);
+        sycl::free(pipeline.results, queue);
+        pipeline.searches = sycl::malloc_device<CenterSearch>(count, queue);
+        pipeline.results = sycl::malloc_device<CenterResult>(count, queue);
+        pipeline.center_capacity = count;
+    }
+
+    queue.memcpy(pipeline.searches, searches, count * sizeof(CenterSearch));
+    search_centers(
+        queue,
+        pipeline.levels[0],
+        pipeline.searches,
+        pipeline.results,
+        count,
+        searches[0].grid_size
+    );
+    queue.memcpy(results, pipeline.results, count * sizeof(CenterResult)).wait();
 }
 
 void download_source(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst) {

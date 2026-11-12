@@ -8,6 +8,7 @@
 #ifndef CCTAG_PORTABLE_PIPELINE_HPP
 #define CCTAG_PORTABLE_PIPELINE_HPP
 
+#include <cstddef>
 #include <cstdint>
 
 namespace cctag {
@@ -22,6 +23,9 @@ enum class Mark : std::uint8_t {
 
 /// The state of each pipeline, one per pipe id
 struct Pipeline;
+
+struct CenterSearch;
+struct CenterResult;
 
 /// The pipeline of a pipe id, created on first use
 Pipeline& pipeline(int pipe_id);
@@ -39,6 +43,15 @@ void run(
 
 /// Runs hysteresis on every level
 void hysteresis(Pipeline& pipeline);
+
+/// Searches the imaged center of `count` candidates on level 0. Copies the searches to the device
+/// and the results back
+void search_centers(
+    Pipeline& pipeline,
+    const CenterSearch* searches,
+    CenterResult* results,
+    std::size_t count
+);
 
 /// Copies the source image of a level into host memory
 void download_source(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst);

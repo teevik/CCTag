@@ -9,13 +9,13 @@
 #include <cctag/Canny.hpp>
 #include <cctag/Detection.hpp>
 #include <cctag/Fitting.hpp>
-#include <cctag/Identification.hpp>
 #include <cctag/Multiresolution.hpp>
 #include <cctag/Probe.hpp>
 #include <cctag/Types.hpp>
 #include <cctag/Vote.hpp>
 #include <cctag/filter/thinning.hpp>
 #include <cctag/portable/Detection.hpp>
+#include <cctag/portable/Identify.hpp>
 #include <cctag/portable/Label.hpp>
 #include <cctag/portable/Pipeline.hpp>
 
@@ -222,38 +222,7 @@ void detect(
     // TODO: Identify markers in SYCL
     if (params._doIdentification) {
         const Label label("identify");
-        const cv::Mat& src = levels[0].src;
-        std::vector<std::vector<ImageCut>> v_selected_cuts(found.size());
-        std::vector<int> detected(found.size(), -1);
-
-        int tag_index = 0;
-        for (const CCTag& marker : found) {
-            detected[tag_index] = identification::identify_step_1(
-                tag_index,
-                marker,
-                v_selected_cuts[tag_index],
-                src,
-                params
-            );
-            ++tag_index;
-        }
-
-        tag_index = 0;
-        for (CCTag& marker : found) {
-            if (detected[tag_index] == status::id_reliable) {
-                detected[tag_index] = identification::identify_step_2(
-                    tag_index,
-                    marker,
-                    v_selected_cuts[tag_index],
-                    bank->getMarkers(),
-                    src,
-                    nullptr,
-                    params
-                );
-            }
-            marker.setStatus(detected[tag_index]);
-            ++tag_index;
-        }
+        identify(pipe, found, levels[0].src, *bank, params);
     }
 
     // TODO: In SYCL
