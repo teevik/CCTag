@@ -14,24 +14,21 @@ namespace portable {
 // imageCenterOptimizationGlob and getNearbyPoints. The kernel of sycl/08_Center.cpp is this loop
 // with one work-item per grid point
 // Steps, per iteration:
-// - Lays a grid of `grid_size` x `grid_size` points around the center, in the conditioned frame,
-//   and evaluates every point
+// - Lays a grid of `grid_size` x `grid_size` points around the center and takes the cost of every
+//   point
 // - Moves the center to the best point and halves the grid
 CenterResult search_center(const CenterSearch& search, Image image) {
     CenterResult result = first_result(search);
     const int points = search.grid_size * search.grid_size;
 
     float size = search.neighbour_size;
-    for (int iteration = 0; iteration < search.iterations; ++iteration) {
-        Evaluation evaluations[max_grid_size * max_grid_size];
+    for (int iteration = 0; iteration < search.iterations && result.found; ++iteration) {
+        float costs[max_grid_size * max_grid_size];
         for (int g = 0; g < points; ++g) {
-            const Point point = grid_point(search, result.center, size, g);
-            evaluations[g] = evaluate(search, image, point);
+            costs[g] = cost(search, image, grid_point(search, result.center, size, g));
         }
 
-        if (!move_to_best(result, evaluations, points)) {
-            return result;
-        }
+        move_to_best(search, result, costs, size);
         size /= float((search.grid_size - 1) / 2);
     }
     return result;

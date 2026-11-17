@@ -6,9 +6,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 #include <cctag/Identification.hpp>
-#include <cctag/geometry/2DTransform.hpp>
 #include <cctag/geometry/Circle.hpp>
-#include <cctag/optimization/conditioner.hpp>
 #include <cctag/portable/CenterSearch.hpp>
 #include <cctag/portable/Identify.hpp>
 #include <cctag/portable/Label.hpp>
@@ -30,19 +28,14 @@ namespace {
 
 using numerical::geometry::Ellipse;
 
-/// The variants of the center search, each one step from the one before. Chosen with the
-/// environment variable CCTAG_PORTABLE_CENTER, read once
+/// The variants of the center search. Chosen with the environment variable CCTAG_PORTABLE_CENTER,
+/// read once
 enum class Variant {
     /// identify_step_2 of the reference
     reference,
-    /// A copy of the reference search, the cost over pairs of cuts
-    pairs,
-    /// The cost from per-sample sums over the cuts
-    sums,
-    /// Sums, with each cut's bounds checked at every grid point, on the plain structs of
-    /// CenterSearch.hpp
+    /// search_center of CenterSearch.cpp on the host, one candidate after another
     parallel,
-    /// `parallel` as one SYCL kernel for all candidates, sycl/08_Center.cpp. The default
+    /// The same search as one SYCL kernel for all candidates, sycl/08_Center.cpp. The default
     device,
 };
 
@@ -58,140 +51,9 @@ Variant variant() {
         if (std::strcmp(name, "reference") == 0) {
             return Variant::reference;
         }
-        if (std::strcmp(name, "pairs") == 0) {
-            return Variant::pairs;
-        }
-        if (std::strcmp(name, "sums") == 0) {
-            return Variant::sums;
-        }
-        throw std::invalid_argument(
-            "CCTAG_PORTABLE_CENTER must be reference, pairs, sums, parallel or device"
-        );
+        throw std::invalid_argument("CCTAG_PORTABLE_CENTER must be reference, parallel or device");
     }();
     return chosen;
-}
-
-/// The mean squared difference between the signals of all pairs of cuts in the image. Copied
-/// from costFunctionGlob
-float pair_cost(const std::vector<ImageCut>& cuts, bool& readable) {
-    float res = 0;
-    std::size_t res_size = 0;
-    for (std::size_t i = 0; i < cuts.size() - 1; ++i) {
-        for (std::size_t j = i + 1; j < cuts.size(); ++j) {
-            if (!cuts[i].outOfBounds() && !cuts[j].outOfBounds()) {
-                const auto& is = cuts[i].imgSignal();
-                const auto& js = cuts[j].imgSignal();
-                for (std::size_t ii = 0; ii < js.size(); ++ii) {
-                    res += std::pow(is[ii] - js[ii], 2);
-                }
-                ++res_size;
-            }
-        }
-    }
-    if (res_size == 0) {
-        readable = false;
-        return std::numeric_limits<float>::max();
-    }
-    return res / res_size;
-}
-
-// The same mean from per-sample sums over the n cuts in the image:
-// sum_k (n * squares_k - sums_k^2) / (n(n-1)/2)
-float sum_cost(const std::vector<ImageCut>& cuts, bool& readable) {
-    const std::size_t samples = cuts.front().imgSignal().size();
-    std::vector<float> sums(samples, 0.f);
-    std::vector<float> squares(samples, 0.f);
-    int n = 0;
-    for (const ImageCut& cut : cuts) {
-        if (cut.outOfBounds()) {
-            continue;
-        }
-        for (std::size_t k = 0; k < samples; ++k) {
-            const float s = cut.imgSignal()[k];
-            sums[k] += s;
-            squares[k] += s * s;
-        }
-        ++n;
-    }
-    if (n < 2) {
-        readable = false;
-        return std::numeric_limits<float>::max();
-    }
-
-    float total = 0.f;
-    for (std::size_t k = 0; k < samples; ++k) {
-        total += float(n) * squares[k] - sums[k] * sums[k];
-    }
-    const int pairs = n * (n - 1) / 2;
-    // Rounding can leave the sum just below zero where the cuts agree, which pairs never do
-    return std::max(total, 0.f) / float(pairs);
-}
-
-// Searches the imaged center as the reference does, writing it and its homography into the marker
-// and the signals at it into the cuts. Copied from refineConicFamilyGlob (part A and the signals
-// of part B) and imageCenterOptimizationGlob
-// Conditions:
-// - A cut that leaves the image at one grid point stays out for every later point and the ID
-//   read, as getSignals sets ImageCut::outOfBounds and nothing resets it
-// - False if no point of a grid is readable. The reference then writes an uninitialised point
-//   into the marker; this copy leaves the last center
-bool search_sticky(
-    CCTag& marker,
-    std::vector<ImageCut>& cuts,
-    const cv::Mat& src,
-    const Parameters& params,
-    bool sums,
-    float& residual
-) {
-    const Ellipse& ellipse = marker.rescaledOuterEllipse();
-    const std::size_t grid_size = params._imagedCenterNGridSample;
-    const float max_semi_axis = std::max(ellipse.a(), ellipse.b());
-
-    // The reference halves the grid until it is finer than 0.02 px
-    float neighbour_size = params._imagedCenterNeighbourSize;
-    while (neighbour_size * max_semi_axis > 0.02) {
-        std::vector<Point2d<Eigen::Vector3f>> points;
-        identification::getNearbyPoints(
-            ellipse,
-            marker.centerImg(),
-            points,
-            neighbour_size,
-            grid_size,
-            identification::GRID
-        );
-
-        bool found = false;
-        residual = std::numeric_limits<float>::max();
-        Point2d<Eigen::Vector3f> best_point = marker.centerImg();
-        Eigen::Matrix3f best_homography = marker.homography();
-        for (const Point2d<Eigen::Vector3f>& point : points) {
-            Eigen::Matrix3f homography;
-            identification::computeHomographyFromEllipseAndImagedCenter(ellipse, point, homography);
-            identification::getSignals(cuts, homography, src);
-
-            bool readable = true;
-            const float res = sums ? sum_cost(cuts, readable) : pair_cost(cuts, readable);
-            if (!readable) {
-                continue;
-            }
-            found = true;
-            if (res < residual) {
-                residual = res;
-                best_point = point;
-                best_homography = homography;
-            }
-        }
-        if (!found) {
-            return false;
-        }
-
-        marker.centerImg() = best_point;
-        marker.homography() = best_homography;
-        neighbour_size /= float((grid_size - 1) / 2);
-    }
-
-    identification::getSignals(cuts, marker.homography(), src);
-    return true;
 }
 
 Matrix to_matrix(const Eigen::Matrix3f& e) {
@@ -219,8 +81,7 @@ Image image_of(const cv::Mat& src) {
 }
 
 // Prepares everything the center search of a candidate needs that doesn't depend on the grid
-// point. Copied from refineConicFamilyGlob, getNearbyPoints and
-// computeHomographyFromEllipseAndImagedCenter
+// point. Copied from refineConicFamilyGlob and computeHomographyFromEllipseAndImagedCenter
 CenterSearch
 prepare(const CCTag& marker, const std::vector<ImageCut>& cuts, const Parameters& params) {
     if (cuts.size() > max_cuts
@@ -241,25 +102,15 @@ prepare(const CCTag& marker, const std::vector<ImageCut>& cuts, const Parameters
     search.to_canonic = to_matrix(to_canonic);
     search.from_canonic = to_matrix(from_canonic);
 
-    // conditionerFromEllipse keeps the scale of the first ellipse it sees in a static, so the
-    // matrices come from it and not from this ellipse alone
-    const Eigen::Matrix3f condition = numerical::optimization::conditionerFromEllipse(ellipse);
-    const Eigen::Matrix3f uncondition = condition.inverse();
-    Ellipse conditioned(ellipse);
-    viewGeometry::projectiveTransform(uncondition, conditioned);
-    search.condition = to_matrix(condition);
-    search.uncondition = to_matrix(uncondition);
-    search.conditioned_axis = std::max(conditioned.a(), conditioned.b());
-
+    search.axis = std::max(ellipse.a(), ellipse.b());
     search.start = {marker.x(), marker.y()};
     search.neighbour_size = params._imagedCenterNeighbourSize;
     search.grid_size = int(params._imagedCenterNGridSample);
 
     // The reference halves the grid until it is finer than 0.02 px
-    const float max_semi_axis = std::max(ellipse.a(), ellipse.b());
     float size = search.neighbour_size;
     search.iterations = 0;
-    while (size * max_semi_axis > 0.02) {
+    while (size * search.axis > 0.02) {
         ++search.iterations;
         size /= float((search.grid_size - 1) / 2);
     }
@@ -278,17 +129,15 @@ prepare(const CCTag& marker, const std::vector<ImageCut>& cuts, const Parameters
 //   After the device search a sample within rounding of the image edge can fall on the other side
 void read_cuts(
     const CenterSearch& search,
-    const CenterResult& result,
+    const Matrix& homography,
     Image image,
     std::vector<ImageCut>& cuts
 ) {
-    const Matrix inverted = inverse(result.homography);
+    const Matrix inverted = inverse(homography);
     for (int i = 0; i < search.cut_count; ++i) {
         const Line line = line_of(search, inverted, i);
         float* signal = cuts[i].imgSignal().data();
-        cuts[i].setOutOfBounds(
-            !read_signal(image, result.homography, line, search.sample_count, signal)
-        );
+        cuts[i].setOutOfBounds(!read_signal(image, homography, line, search.sample_count, signal));
     }
 }
 
@@ -403,59 +252,20 @@ void identify(
         }
     }
 
-    const Variant chosen = variant();
-    if (chosen == Variant::parallel || chosen == Variant::device) {
-        const Image image = image_of(src);
-        // The candidates that reach the search, one after another, and where each marker's is
-        std::vector<CenterSearch> searches;
-        std::vector<int> slot(count, -1);
-        std::vector<CenterResult> results;
-        {
-            const Label label("center search");
-            int i = 0;
-            for (const CCTag& marker : markers) {
-                if (status[i] == status::id_reliable) {
-                    slot[i] = int(searches.size());
-                    searches.push_back(prepare(marker, cuts[i], params));
-                }
-                ++i;
-            }
-
-            results.resize(searches.size());
-            if (chosen == Variant::device) {
-                search_centers(pipeline, searches.data(), results.data(), searches.size());
-            } else {
-                for (std::size_t k = 0; k < searches.size(); ++k) {
-                    results[k] = search_center(searches[k], image);
-                }
-            }
-        }
-
-        // The stage bench reads the searches of one frame from here, see sycl/bench/main.cpp
-        if (const char* path = std::getenv("CCTAG_PORTABLE_CENTER_DUMP")) {
-            std::ofstream(path, std::ios::binary)
-                .write(
-                    reinterpret_cast<const char*>(searches.data()),
-                    searches.size() * sizeof(CenterSearch)
-                );
-        }
-
-        const Label label("ID read");
+    if (variant() == Variant::reference) {
+        const Label label("center search and ID read");
         int i = 0;
         for (CCTag& marker : markers) {
             if (status[i] == status::id_reliable) {
-                const CenterSearch& search = searches[slot[i]];
-                const CenterResult& result = results[slot[i]];
-                if (result.found) {
-                    marker.centerImg() = Point2d<Eigen::Vector3f>(result.center.x, result.center.y);
-                    marker.homography() = to_eigen(result.homography);
-                    read_cuts(search, result, image, cuts[i]);
-                    status[i] =
-                        read_id(marker, cuts[i], result.residual, bank.getMarkers(), params);
-                } else {
-                    marker.setQuality(1.f / result.residual);
-                    status[i] = status::opti_has_diverged;
-                }
+                status[i] = identification::identify_step_2(
+                    i,
+                    marker,
+                    cuts[i],
+                    bank.getMarkers(),
+                    src,
+                    nullptr,
+                    params
+                );
             }
             marker.setStatus(status[i]);
             ++i;
@@ -463,38 +273,55 @@ void identify(
         return;
     }
 
-    int i = 0;
-    for (CCTag& marker : markers) {
-        if (status[i] != status::id_reliable) {
-            marker.setStatus(status[i]);
+    const Image image = image_of(src);
+    // The candidates that reach the search, one after another, and where each marker's is
+    std::vector<CenterSearch> searches;
+    std::vector<int> slot(count, -1);
+    std::vector<CenterResult> results;
+    {
+        const Label label("center search");
+        int i = 0;
+        for (const CCTag& marker : markers) {
+            if (status[i] == status::id_reliable) {
+                slot[i] = int(searches.size());
+                searches.push_back(prepare(marker, cuts[i], params));
+            }
             ++i;
-            continue;
         }
 
-        if (chosen == Variant::reference) {
-            const Label label("center search and ID read");
-            status[i] = identification::identify_step_2(
-                i,
-                marker,
-                cuts[i],
-                bank.getMarkers(),
-                src,
-                nullptr,
-                params
-            );
+        results.resize(searches.size());
+        if (variant() == Variant::device) {
+            search_centers(pipeline, searches.data(), results.data(), searches.size());
         } else {
-            float residual = std::numeric_limits<float>::max();
-            bool found;
-            {
-                const Label label("center search");
-                found =
-                    search_sticky(marker, cuts[i], src, params, chosen == Variant::sums, residual);
+            for (std::size_t k = 0; k < searches.size(); ++k) {
+                results[k] = search_center(searches[k], image);
             }
-            const Label label("ID read");
-            if (found) {
-                status[i] = read_id(marker, cuts[i], residual, bank.getMarkers(), params);
+        }
+    }
+
+    // The stage bench reads the searches of one frame from here, see sycl/bench/main.cpp
+    if (const char* path = std::getenv("CCTAG_PORTABLE_CENTER_DUMP")) {
+        std::ofstream(path, std::ios::binary)
+            .write(
+                reinterpret_cast<const char*>(searches.data()),
+                searches.size() * sizeof(CenterSearch)
+            );
+    }
+
+    const Label label("ID read");
+    int i = 0;
+    for (CCTag& marker : markers) {
+        if (status[i] == status::id_reliable) {
+            const CenterSearch& search = searches[slot[i]];
+            const CenterResult& result = results[slot[i]];
+            if (result.found) {
+                marker.centerImg() = Point2d<Eigen::Vector3f>(result.center.x, result.center.y);
+                const Matrix homography = homography_at(search, result.center);
+                marker.homography() = to_eigen(homography);
+                read_cuts(search, homography, image, cuts[i]);
+                status[i] = read_id(marker, cuts[i], result.residual, bank.getMarkers(), params);
             } else {
-                marker.setQuality(1.f / residual);
+                marker.setQuality(1.f / result.residual);
                 status[i] = status::opti_has_diverged;
             }
         }

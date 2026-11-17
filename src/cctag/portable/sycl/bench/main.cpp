@@ -66,8 +66,7 @@ int main(int argc, char** argv) {
 
     CLI::App app(
         "Times one stage of the portable SYCL pipeline on every level. Hysteresis overwrites its "
-        "input, so its time includes suppress. Center runs on level 0 for the candidates in "
-        "--searches. ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
+        "input, so its time includes suppress. ACPP_VISIBILITY_MASK=cuda|omp picks the device.",
         "cctag-portable-bench"
     );
     app.add_option("--stage", stage_name)->check(CLI::IsMember(stage_names))->capture_default_str();
@@ -187,6 +186,13 @@ int main(int argc, char** argv) {
     const int search_count = searches.size();
     auto* device_searches = sycl::malloc_device<CenterSearch>(searches.size(), queue);
     auto* device_results = sycl::malloc_device<CenterResult>(searches.size(), queue);
+    int grid_size = 0;
+    int iterations = 0;
+    for (const CenterSearch& search : searches) {
+        grid_size = search.grid_size;
+        iterations = std::max(iterations, search.iterations);
+    }
+    auto* device_costs = sycl::malloc_device<float>(searches.size() * grid_size * grid_size, queue);
     queue.memcpy(device_searches, searches.data(), searches.size() * sizeof(CenterSearch));
 
     // The timed stage on every level, as run() does
@@ -217,8 +223,11 @@ int main(int argc, char** argv) {
                     levels[0],
                     device_searches,
                     device_results,
+                    device_costs,
                     search_count,
-                    searches[0].grid_size
+                    grid_size,
+                    searches[0].neighbour_size,
+                    iterations
                 );
                 break;
         }

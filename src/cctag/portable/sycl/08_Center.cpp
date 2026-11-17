@@ -13,56 +13,60 @@ namespace cctag {
 namespace portable {
 
 // Searches the imaged center of every candidate on level 0
-// - One work-group per candidate, one work-item per grid point
-// - The work-items run every iteration of the search, so the whole search is one launch
+// - The center of every candidate lives in `results` between the launches
+// - `iterations` is the most any candidate takes. One that takes fewer, or has no readable grid,
+//   sits the rest out
+// - The work-groups only spread the grid points: a group per row runs well on both devices, while
+//   a plain range puts every point of the frame in one or two blocks on the GPU
 // Steps, per iteration:
-// - Every work-item evaluates its grid point into local memory
-// - Every work-item picks the same best point from local memory and moves its center there, so no
-//   work-item has to tell the others where the center went
+// - Takes the cost of every grid point of every candidate into `costs`
+// - Moves the center of every candidate to the best point of its grid, and halves the grid
 void search_centers(
     sycl::queue& queue,
     const Level& level,
     const CenterSearch* searches,
     CenterResult* results,
+    float* costs,
     int count,
-    int grid_size
+    int grid_size,
+    float neighbour_size,
+    int iterations
 ) {
     const Label label("center");
     const Image image = {level.source, int(level.width), int(level.height), int(level.width)};
     const int points = grid_size * grid_size;
 
-    queue.submit([&](sycl::handler& handler) {
-        // The evaluations of the current grid of the work-group
-        const sycl::local_accessor<Evaluation> evaluations(points, handler);
+    // Parallel for all candidates
+    queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+        results[id] = first_result(searches[id]);
+    });
 
-        // Parallel for all grid points of all candidates
-        const auto range = sycl::nd_range<1>(count * points, points);
-        handler.parallel_for(range, [=](sycl::nd_item<1> item) {
-            const CenterSearch& search = searches[item.get_group(0)];
-            const int g = item.get_local_id(0);
+    float size = neighbour_size;
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        // Parallel for all grid points of all candidates, one work-group per row of a grid
+        const auto grids = sycl::nd_range<1>(count * points, grid_size);
+        queue.parallel_for(grids, [=](sycl::nd_item<1> item) {
+            const int point = item.get_global_id(0);
+            const int candidate = point / points;
+            const int g = point % points;
 
-            CenterResult result = first_result(search);
-            float size = search.neighbour_size;
-            for (int iteration = 0; iteration < search.iterations; ++iteration) {
-                const Point point = grid_point(search, result.center, size, g);
-                evaluations[g] = evaluate(search, image, point);
-                sycl::group_barrier(item.get_group());
-
-                const bool moved = move_to_best(result, &evaluations[0], points);
-                // The next grid overwrites the evaluations, which others may still be reading
-                sycl::group_barrier(item.get_group());
-
-                if (!moved) {
-                    break;
-                }
-                size /= float((search.grid_size - 1) / 2);
-            }
-
-            if (g == 0) {
-                results[item.get_group(0)] = result;
+            const CenterSearch& search = searches[candidate];
+            const CenterResult& result = results[candidate];
+            if (iteration < search.iterations && result.found) {
+                costs[point] = cost(search, image, grid_point(search, result.center, size, g));
             }
         });
-    });
+
+        // Parallel for all candidates
+        queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            const CenterSearch& search = searches[id];
+            if (iteration < search.iterations && results[id].found) {
+                move_to_best(search, results[id], costs + id[0] * points, size);
+            }
+        });
+
+        size /= float((grid_size - 1) / 2);
+    }
 }
 
 } // namespace portable

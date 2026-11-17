@@ -64,16 +64,12 @@ struct CenterSearch {
     Matrix to_canonic;
     /// From the canonical frame back to the image
     Matrix from_canonic;
-    /// From the image to the conditioned frame the grid is laid out in
-    Matrix condition;
-    /// From the conditioned frame back to the image
-    Matrix uncondition;
-    /// The larger semi-axis of the outer ellipse in the conditioned frame
-    float conditioned_axis;
+    /// The larger semi-axis of the outer ellipse
+    float axis;
 
     /// The center the first grid is laid around
     Point start;
-    /// The width of the first grid, relative to `conditioned_axis`
+    /// The width of the first grid, relative to `axis`
     float neighbour_size;
     /// Each iteration halves the grid
     int iterations;
@@ -93,20 +89,12 @@ struct CenterResult {
     /// False when an iteration had no grid point with two cuts in the image
     bool found;
     Point center;
-    /// From the marker plane to the image, at `center`
-    Matrix homography;
     /// The cost at `center`
     float residual;
 };
 
-/// The cost of one grid point
-struct Evaluation {
-    Point point;
-    /// False when fewer than two cuts are in the image
-    bool readable;
-    float residual;
-    Matrix homography;
-};
+/// The cost of a grid point with fewer than two cuts in the image, above any other cost
+constexpr float unreadable = std::numeric_limits<float>::max();
 
 /// Searches the imaged center of one candidate on the level 0 image
 CenterResult search_center(const CenterSearch& search, Image image);
@@ -116,15 +104,6 @@ inline Point apply(const Matrix& h, Point p) {
     const float u = h.m[0][0] * p.x + h.m[0][1] * p.y + h.m[0][2];
     const float v = h.m[1][0] * p.x + h.m[1][1] * p.y + h.m[1][2];
     const float w = h.m[2][0] * p.x + h.m[2][1] * p.y + h.m[2][2];
-    return {u / w, v / w};
-}
-
-/// Applies a matrix to a point as Eigen's product does in condition() of conditioner.hpp, which
-/// adds the last two terms first
-inline Point transform(const Matrix& t, Point p) {
-    const float u = t.m[0][0] * p.x + (t.m[0][1] * p.y + t.m[0][2]);
-    const float v = t.m[1][0] * p.x + (t.m[1][1] * p.y + t.m[1][2]);
-    const float w = t.m[2][0] * p.x + (t.m[2][1] * p.y + t.m[2][2]);
     return {u / w, v / w};
 }
 
@@ -248,21 +227,19 @@ read_signal(Image image, const Matrix& homography, const Line& line, int count, 
 }
 
 // Grid point g of a grid `size` wide around `center`, with g = i * grid_size + j and i along x.
-// Copied from getNearbyPoints
+// From getNearbyPoints, which lays the same grid in a conditioned frame: a shift and one scale,
+// which cancel
 inline Point grid_point(const CenterSearch& search, Point center, float size, int g) {
-    const float width = size * search.conditioned_axis;
-    const float half = width / 2.f;
-    const float step = width / (search.grid_size - 1);
-    const Point conditioned = transform(search.condition, center);
+    const float step = size * search.axis / (search.grid_size - 1);
+    const int middle = (search.grid_size - 1) / 2;
 
     const int i = g / search.grid_size;
     const int j = g % search.grid_size;
-    const Point grid = {conditioned.x - half + i * step, conditioned.y - half + j * step};
-    return transform(search.uncondition, grid);
+    return {center.x + (i - middle) * step, center.y + (j - middle) * step};
 }
 
-// Evaluates the cost of one grid point. Copied from costFunctionGlob, with the cost from per-sample
-// sums instead of pairs of cuts
+// The cost of a center at `point`. Copied from costFunctionGlob, with the cost from per-sample sums
+// instead of pairs of cuts
 // Steps:
 // - Reads the signal along every cut that stays in the image at this point. Checking its two ends
 //   is not enough: a cut that crosses the line the homography sends to infinity leaves the image
@@ -270,11 +247,11 @@ inline Point grid_point(const CenterSearch& search, Point center, float size, in
 // - Sums each sample and its square over those n cuts
 // - The mean of the squared differences over all n(n-1)/2 pairs of cuts is then
 //   sum_k (n * squares_k - sums_k^2) / pairs
-inline Evaluation evaluate(const CenterSearch& search, Image image, Point point) {
-    Evaluation evaluation;
-    evaluation.point = point;
-    evaluation.homography = homography_at(search, point);
-    const Matrix inverted = inverse(evaluation.homography);
+// Conditions:
+// - `unreadable` if fewer than two cuts are in the image
+inline float cost(const CenterSearch& search, Image image, Point point) {
+    const Matrix homography = homography_at(search, point);
+    const Matrix inverted = inverse(homography);
 
     float sums[max_samples] = {};
     float squares[max_samples] = {};
@@ -282,7 +259,7 @@ inline Evaluation evaluate(const CenterSearch& search, Image image, Point point)
     for (int cut = 0; cut < search.cut_count; ++cut) {
         const Line line = line_of(search, inverted, cut);
         float signal[max_samples];
-        if (!read_signal(image, evaluation.homography, line, search.sample_count, signal)) {
+        if (!read_signal(image, homography, line, search.sample_count, signal)) {
             continue;
         }
         for (int k = 0; k < search.sample_count; ++k) {
@@ -291,11 +268,8 @@ inline Evaluation evaluate(const CenterSearch& search, Image image, Point point)
         }
         ++n;
     }
-
     if (n < 2) {
-        evaluation.readable = false;
-        evaluation.residual = std::numeric_limits<float>::max();
-        return evaluation;
+        return unreadable;
     }
 
     float total = 0.f;
@@ -303,36 +277,28 @@ inline Evaluation evaluate(const CenterSearch& search, Image image, Point point)
         total += float(n) * squares[k] - sums[k] * sums[k];
     }
     const int pairs = n * (n - 1) / 2;
-
-    evaluation.readable = true;
     // Rounding can leave the sum just below zero where the cuts agree, which pairs never do
-    evaluation.residual = std::max(total, 0.f) / float(pairs);
-    return evaluation;
+    return std::max(total, 0.f) / float(pairs);
 }
 
-// Moves the result to the best of the evaluations of one grid: the lowest residual, the first
-// point on a tie. Copied from imageCenterOptimizationGlob
+// Moves the center to the best point of its grid, given the cost of every point: the lowest cost,
+// the first point on a tie. Copied from imageCenterOptimizationGlob
 // Conditions:
-// - False, and not `found`, if no point of the grid has two cuts in the image. The center stays
-//   where it was
-inline bool move_to_best(CenterResult& result, const Evaluation* evaluations, int count) {
-    int best = -1;
-    for (int g = 0; g < count; ++g) {
-        if (evaluations[g].readable
-            && (best < 0 || evaluations[g].residual < evaluations[best].residual)) {
+// - Not `found` if every point of the grid is unreadable. The center stays where it was
+inline void
+move_to_best(const CenterSearch& search, CenterResult& result, const float* costs, float size) {
+    int best = 0;
+    for (int g = 1; g < search.grid_size * search.grid_size; ++g) {
+        if (costs[g] < costs[best]) {
             best = g;
         }
     }
 
-    if (best < 0) {
-        result.found = false;
-        result.residual = std::numeric_limits<float>::max();
-        return false;
+    result.residual = costs[best];
+    result.found = costs[best] < unreadable;
+    if (result.found) {
+        result.center = grid_point(search, result.center, size, best);
     }
-    result.center = evaluations[best].point;
-    result.homography = evaluations[best].homography;
-    result.residual = evaluations[best].residual;
-    return true;
 }
 
 /// The result before the first grid: found, at the start, with no residual yet
@@ -340,7 +306,7 @@ inline CenterResult first_result(const CenterSearch& search) {
     CenterResult result = {};
     result.found = true;
     result.center = search.start;
-    result.residual = std::numeric_limits<float>::max();
+    result.residual = unreadable;
     return result;
 }
 

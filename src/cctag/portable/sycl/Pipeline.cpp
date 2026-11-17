@@ -11,6 +11,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <iostream>
 #include <map>
@@ -33,9 +34,11 @@ struct Pipeline {
     Mark* maps = nullptr;
     /// The union-find forests of every level, one after another
     std::int32_t* parents = nullptr;
-    /// The inputs and results of the center search, room for `center_capacity` candidates
+    /// The inputs, results and grid costs of the center search, room for `center_capacity`
+    /// candidates
     CenterSearch* searches = nullptr;
     CenterResult* results = nullptr;
+    float* costs = nullptr;
     std::size_t center_capacity = 0;
 };
 
@@ -61,6 +64,8 @@ void release(Pipeline& pipeline) {
     pipeline.searches = nullptr;
     sycl::free(pipeline.results, pipeline.queue);
     pipeline.results = nullptr;
+    sycl::free(pipeline.costs, pipeline.queue);
+    pipeline.costs = nullptr;
     pipeline.center_capacity = 0;
 }
 
@@ -173,13 +178,21 @@ void search_centers(
     }
 
     auto& queue = pipeline.queue;
+    const int grid_size = searches[0].grid_size;
     // Grows with the most candidates a frame has had
     if (count > pipeline.center_capacity) {
         sycl::free(pipeline.searches, queue);
         sycl::free(pipeline.results, queue);
+        sycl::free(pipeline.costs, queue);
         pipeline.searches = sycl::malloc_device<CenterSearch>(count, queue);
         pipeline.results = sycl::malloc_device<CenterResult>(count, queue);
+        pipeline.costs = sycl::malloc_device<float>(count * grid_size * grid_size, queue);
         pipeline.center_capacity = count;
+    }
+
+    int iterations = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        iterations = std::max(iterations, searches[i].iterations);
     }
 
     queue.memcpy(pipeline.searches, searches, count * sizeof(CenterSearch));
@@ -188,8 +201,11 @@ void search_centers(
         pipeline.levels[0],
         pipeline.searches,
         pipeline.results,
+        pipeline.costs,
         count,
-        searches[0].grid_size
+        grid_size,
+        searches[0].neighbour_size,
+        iterations
     );
     queue.memcpy(results, pipeline.results, count * sizeof(CenterResult)).wait();
 }

@@ -96,14 +96,18 @@ void suppress(sycl::queue& queue, const Level& level, float low, float high);
 /// 04: Canny hysteresis on every level of the frame at once
 void hysteresis(sycl::queue& queue, std::span<const Level> levels);
 
-/// 08: Searches the imaged center of `count` candidates on level 0, in device memory
+/// 08: Searches the imaged center of `count` candidates on level 0, in device memory. `costs` has
+/// room for every grid point of every candidate, and `iterations` is the most a candidate takes
 void search_centers(
     sycl::queue& queue,
     const Level& level,
     const CenterSearch* searches,
     CenterResult* results,
+    float* costs,
     int count,
-    int grid_size
+    int grid_size,
+    float neighbour_size,
+    int iterations
 );
 
 } // namespace portable
