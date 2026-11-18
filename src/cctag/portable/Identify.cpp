@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <limits>
 #include <list>
@@ -27,34 +26,6 @@ namespace portable {
 namespace {
 
 using numerical::geometry::Ellipse;
-
-/// The variants of the center search. Chosen with the environment variable CCTAG_PORTABLE_CENTER,
-/// read once
-enum class Variant {
-    /// identify_step_2 of the reference
-    reference,
-    /// search_center of CenterSearch.cpp on the host, one candidate after another
-    parallel,
-    /// The same search as one SYCL kernel for all candidates, sycl/08_Center.cpp. The default
-    device,
-};
-
-Variant variant() {
-    static const Variant chosen = [] {
-        const char* name = std::getenv("CCTAG_PORTABLE_CENTER");
-        if (!name || std::strcmp(name, "device") == 0) {
-            return Variant::device;
-        }
-        if (std::strcmp(name, "parallel") == 0) {
-            return Variant::parallel;
-        }
-        if (std::strcmp(name, "reference") == 0) {
-            return Variant::reference;
-        }
-        throw std::invalid_argument("CCTAG_PORTABLE_CENTER must be reference, parallel or device");
-    }();
-    return chosen;
-}
 
 Matrix to_matrix(const Eigen::Matrix3f& e) {
     Matrix a;
@@ -229,9 +200,8 @@ int read_id(
 // Identifies every candidate marker in three parts, each with a label
 // Steps:
 // - Cut selection: identify_step_1 of the reference
-// - Center search: the variant from CCTAG_PORTABLE_CENTER, by default `device`
+// - Center search: on the pipeline's device, sycl/08_Center.cpp
 // - ID read: read_id, a copy of the end of the reference
-// The `reference` variant runs identify_step_2, which holds both the center search and the ID read
 void identify(
     Pipeline& pipeline,
     CCTag::List& markers,
@@ -252,27 +222,6 @@ void identify(
         }
     }
 
-    if (variant() == Variant::reference) {
-        const Label label("center search and ID read");
-        int i = 0;
-        for (CCTag& marker : markers) {
-            if (status[i] == status::id_reliable) {
-                status[i] = identification::identify_step_2(
-                    i,
-                    marker,
-                    cuts[i],
-                    bank.getMarkers(),
-                    src,
-                    nullptr,
-                    params
-                );
-            }
-            marker.setStatus(status[i]);
-            ++i;
-        }
-        return;
-    }
-
     const Image image = image_of(src);
     // The candidates that reach the search, one after another, and where each marker's is
     std::vector<CenterSearch> searches;
@@ -290,13 +239,7 @@ void identify(
         }
 
         results.resize(searches.size());
-        if (variant() == Variant::device) {
-            search_centers(pipeline, searches.data(), results.data(), searches.size());
-        } else {
-            for (std::size_t k = 0; k < searches.size(); ++k) {
-                results[k] = search_center(searches[k], image);
-            }
-        }
+        search_centers(pipeline, searches.data(), results.data(), searches.size());
     }
 
     // The stage bench reads the searches of one frame from here, see sycl/bench/main.cpp

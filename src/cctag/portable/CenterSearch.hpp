@@ -8,8 +8,8 @@
 #ifndef CCTAG_PORTABLE_CENTER_SEARCH_HPP
 #define CCTAG_PORTABLE_CENTER_SEARCH_HPP
 
-// The center search of one candidate. Everything but search_center is defined here, so that the
-// host search and the SYCL kernel of sycl/08_Center.cpp compile the same functions
+// The center search of one candidate: what the host prepares, and the functions the SYCL kernels of
+// sycl/08_Center.cpp run
 
 #include <algorithm>
 #include <cmath>
@@ -95,9 +95,6 @@ struct CenterResult {
 
 /// The cost of a grid point with fewer than two cuts in the image, above any other cost
 constexpr float unreadable = std::numeric_limits<float>::max();
-
-/// Searches the imaged center of one candidate on the level 0 image
-CenterResult search_center(const CenterSearch& search, Image image);
 
 /// Applies a homography to a point. Copied from applyHomography in Identification.hpp
 inline Point apply(const Matrix& h, Point p) {

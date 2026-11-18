@@ -18,8 +18,8 @@
 namespace cctag {
 namespace portable {
 
-/// Identifies every candidate marker on the level 0 image and sets its status. The `device`
-/// variant of the center search runs on the pipeline's device
+/// Identifies every candidate marker on the level 0 image and sets its status. The center search
+/// runs on the pipeline's device
 void identify(
     Pipeline& pipeline,
     CCTag::List& markers,

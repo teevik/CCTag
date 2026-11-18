@@ -179,6 +179,7 @@ void search_centers(
 
     auto& queue = pipeline.queue;
     const int grid_size = searches[0].grid_size;
+
     // Grows with the most candidates a frame has had
     if (count > pipeline.center_capacity) {
         sycl::free(pipeline.searches, queue);
