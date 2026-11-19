@@ -15,7 +15,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
-#include <limits>
 #include <list>
 #include <stdexcept>
 #include <vector>
@@ -52,7 +51,7 @@ Image image_of(const cv::Mat& src) {
 }
 
 // Prepares everything the center search of a candidate needs that doesn't depend on the grid
-// point. Copied from refineConicFamilyGlob and computeHomographyFromEllipseAndImagedCenter
+// point
 CenterSearch
 prepare(const CCTag& marker, const std::vector<ImageCut>& cuts, const Parameters& params) {
     if (cuts.size() > max_cuts
@@ -112,74 +111,49 @@ void read_cuts(
     }
 }
 
-// Reads the marker's ID from the signals along its cuts at the found center. Copied from
-// refineConicFamilyGlob (part B after getSignals) and identify_step_2 (after
-// refineConicFamilyGlob)
-// Steps:
-// - The median over the cuts in the image of each sample is a barcode. Its range normalises the
-//   residual, and over 2.7 the search counts as diverged
-// - orazioDistanceRobust gives each cut's nearest ID, and the ID most cuts agree on wins
-// - Pushes the marker's ellipses from the homography
-int read_id(
-    CCTag& marker,
-    const std::vector<ImageCut>& cuts,
-    float residual,
-    const identification::RadiusRatioBank& radius_ratios,
-    const Parameters& params
-) {
-    std::vector<std::size_t> correct_cut_indices;
-    correct_cut_indices.reserve(cuts.size());
-    for (std::size_t i = 0; i < cuts.size(); ++i) {
-        if (!cuts[i].outOfBounds()) {
-            correct_cut_indices.push_back(i);
+// The barcode the cuts share: the median of each sample over the cuts in the image
+std::vector<float> bar_code_of(const std::vector<ImageCut>& cuts) {
+    std::vector<const ImageCut*> in_image;
+    for (const ImageCut& cut : cuts) {
+        if (!cut.outOfBounds()) {
+            in_image.push_back(&cut);
         }
     }
 
-    const std::size_t signal_size = cuts[0].imgSignal().size();
-    std::vector<float> bar_code(signal_size);
-    std::vector<float> signal_along_x(correct_cut_indices.size());
-    for (std::size_t i = 0; i < signal_size; ++i) {
-        for (std::size_t k = 0; k < correct_cut_indices.size(); ++k) {
-            signal_along_x[k] = cuts[correct_cut_indices[k]].imgSignal()[i];
+    std::vector<float> bar_code(cuts.front().imgSignal().size());
+    std::vector<float> samples(in_image.size());
+    for (std::size_t i = 0; i < bar_code.size(); ++i) {
+        for (std::size_t k = 0; k < in_image.size(); ++k) {
+            samples[k] = in_image[k]->imgSignal()[i];
         }
-        bar_code[i] = identification::computeMedian(signal_along_x);
+        bar_code[i] = identification::computeMedian(samples);
     }
+    return bar_code;
+}
 
-    const float v_min = *std::min_element(bar_code.begin(), bar_code.end());
-    const float v_max = *std::max_element(bar_code.begin(), bar_code.end());
-    const float magnitude = v_max - v_min;
+float contrast_of(const std::vector<float>& bar_code) {
+    const auto range = std::minmax_element(bar_code.begin(), bar_code.end());
+    return *range.second - *range.first;
+}
 
-    residual = std::sqrt(residual) / magnitude;
-    marker.setQuality(1.f / residual);
-    if (residual > 2.7f) {
-        return status::opti_has_diverged;
+// The ID with the most votes, the first one on a tie
+int most_voted(const std::vector<std::list<float>>& votes) {
+    const auto fewer = [](const std::list<float>& a, const std::list<float>& b) {
+        return a.size() < b.size();
+    };
+    return int(std::max_element(votes.begin(), votes.end(), fewer) - votes.begin());
+}
+
+float mean_of(const std::list<float>& values) {
+    float sum = 0;
+    for (const float value : values) {
+        sum += value;
     }
+    return sum / values.size();
+}
 
-    std::vector<std::list<float>> scores(radius_ratios.size());
-    identification::orazioDistanceRobust(scores, radius_ratios, cuts, params._minIdentProba);
-
-    int max_size = 0;
-    int i_max = 0;
-    for (int i = 0; i < int(scores.size()); ++i) {
-        if (int(scores[i].size()) > max_size) {
-            i_max = i;
-            max_size = int(scores[i].size());
-        }
-    }
-
-    float score = 0;
-    for (const float proba : scores[i_max]) {
-        score += proba;
-    }
-    score /= scores[i_max].size();
-
-    IdSet id_set;
-    id_set.reserve(6);
-    marker.setId(i_max);
-    marker.setIdSet(id_set);
-    marker.setRadiusRatios(radius_ratios[i_max]);
-
-    // An exception can be thrown when a degenerate ellipse is computed
+// Pushes the marker's ellipses from its homography, false if one is degenerate
+bool push_ellipses(CCTag& marker) {
     try {
         const Eigen::Matrix3f inverted = marker.homography().inverse();
         std::vector<Ellipse>& ellipses = marker.ellipses();
@@ -189,10 +163,40 @@ int read_id(
         }
         ellipses.push_back(marker.rescaledOuterEllipse());
     } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// Reads the marker's ID from the signals along its cuts at the found center
+int read_id(
+    CCTag& marker,
+    const std::vector<ImageCut>& cuts,
+    float residual,
+    const identification::RadiusRatioBank& radius_ratios,
+    const Parameters& params
+) {
+    // The barcode's contrast normalises the residual, and over 2.7 the search counts as diverged
+    const float normalised = std::sqrt(residual) / contrast_of(bar_code_of(cuts));
+    marker.setQuality(1.f / normalised);
+    if (normalised > 2.7f) {
+        return status::opti_has_diverged;
+    }
+
+    // Each cut votes for its nearest ID with its probability, and the ID most cuts agree on wins
+    std::vector<std::list<float>> votes(radius_ratios.size());
+    identification::orazioDistanceRobust(votes, radius_ratios, cuts, params._minIdentProba);
+    const int id = most_voted(votes);
+    marker.setId(id);
+    marker.setRadiusRatios(radius_ratios[id]);
+
+    if (!push_ellipses(marker)) {
         return status::degenerate;
     }
 
-    return score > params._minIdentProba ? status::id_reliable : status::id_not_reliable;
+    // The ID is reliable if its votes are on average probable enough
+    const bool reliable = mean_of(votes[id]) > params._minIdentProba;
+    return reliable ? status::id_reliable : status::id_not_reliable;
 }
 
 } // namespace

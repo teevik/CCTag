@@ -19,13 +19,13 @@
 namespace cctag {
 namespace portable {
 
-/// The most cuts a candidate can have. The reference selects 22
+/// The most cuts a candidate can have
 constexpr int max_cuts = 32;
 
-/// The most samples along a cut. The reference takes 100
+/// The most samples along a cut
 constexpr int max_samples = 128;
 
-/// The most points along one side of the grid. The reference lays 5
+/// The most points along one side of the grid
 constexpr int max_grid_size = 8;
 
 /// A 3x3 matrix, row by row
@@ -47,6 +47,26 @@ struct Point {
     float x;
     float y;
 };
+
+inline Point operator+(Point a, Point b) {
+    return {a.x + b.x, a.y + b.y};
+}
+
+inline Point operator-(Point a, Point b) {
+    return {a.x - b.x, a.y - b.y};
+}
+
+inline Point operator*(Point a, float s) {
+    return {a.x * s, a.y * s};
+}
+
+inline Point operator/(Point a, float s) {
+    return {a.x / s, a.y / s};
+}
+
+inline Point& operator+=(Point& a, Point b) {
+    return a = a + b;
+}
 
 /// A cut in the marker plane for one homography: its first sample and the step to the next
 struct Line {
@@ -104,12 +124,12 @@ inline Point apply(const Matrix& h, Point p) {
     return {u / w, v / w};
 }
 
-/// a * b, adding the terms in the order Eigen's 3x3 product does
+/// a * b
 inline Matrix multiply(const Matrix& a, const Matrix& b) {
     Matrix c;
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
-            c.m[i][j] = a.m[i][0] * b.m[0][j] + (a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j]);
+            c.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
         }
     }
     return c;
@@ -120,8 +140,7 @@ inline bool inside(Image image, Point p) {
     return p.x >= 0.f && p.x < image.width - 1 && p.y >= 0.f && p.y < image.height - 1;
 }
 
-/// The pixel at p, interpolated from its four neighbours. Copied from getPixelBilinear in
-/// Identification.hpp, which halves the value
+/// The pixel at p, interpolated from its four neighbours
 inline float pixel(Image image, Point p) {
     const int px = int(p.x);
     const int py = int(p.y);
@@ -141,8 +160,7 @@ inline float pixel(Image image, Point p) {
 }
 
 // The homography from the marker plane to the image that maps the marker center to `center` and
-// the unit circle to the outer ellipse. Copied from computeHomographyFromEllipseAndImagedCenter,
-// with the canonical form computed once by the host
+// the unit circle to the outer ellipse
 inline Matrix homography_at(const CenterSearch& search, Point center) {
     const float q11 = search.q11;
     const float q22 = search.q22;
@@ -172,7 +190,7 @@ inline Matrix homography_at(const CenterSearch& search, Point center) {
     return multiply(search.from_canonic, h);
 }
 
-// The inverse of a matrix from its cofactors, in the order Eigen's 3x3 inverse computes them
+// The inverse of a matrix from its cofactors
 inline Matrix inverse(const Matrix& a) {
     const auto cofactor = [&](int i, int j) -> float {
         const int i1 = (i + 1) % 3;
@@ -183,7 +201,7 @@ inline Matrix inverse(const Matrix& a) {
     };
 
     const float det =
-        cofactor(0, 0) * a.m[0][0] + (cofactor(1, 0) * a.m[1][0] + cofactor(2, 0) * a.m[2][0]);
+        a.m[0][0] * cofactor(0, 0) + a.m[0][1] * cofactor(0, 1) + a.m[0][2] * cofactor(0, 2);
     const float inverted_det = 1.f / det;
 
     Matrix b;
@@ -195,19 +213,17 @@ inline Matrix inverse(const Matrix& a) {
     return b;
 }
 
-// Where a cut lies in the marker plane. Copied from extractSignalUsingHomography
+// Where a cut lies in the marker plane
 // - Its stop on the outer ellipse goes back through the inverse homography
 // - It starts at `signal_begin` of the way from the marker center to the stop
 inline Line line_of(const CenterSearch& search, const Matrix& inverse, int cut) {
     const Point stop = apply(inverse, search.cut_stops[cut]);
-    const Point start = {stop.x * search.signal_begin, stop.y * search.signal_begin};
-    const float steps = search.sample_count - 1.f;
-    return {start, {(stop.x - start.x) / steps, (stop.y - start.y) / steps}};
+    const Point start = stop * search.signal_begin;
+    return {start, (stop - start) / (search.sample_count - 1.f)};
 }
 
 // Reads the signal along a line, stepping in the marker plane, and stops at the first sample
-// outside the image. Copied from extractSignalUsingHomography, which reads on past such a sample
-// and keeps the old value there
+// outside the image
 inline bool
 read_signal(Image image, const Matrix& homography, const Line& line, int count, float* signal) {
     Point p = line.start;
@@ -217,33 +233,23 @@ read_signal(Image image, const Matrix& homography, const Line& line, int count, 
             return false;
         }
         signal[i] = pixel(image, sample);
-        p.x += line.step.x;
-        p.y += line.step.y;
+        p += line.step;
     }
     return true;
 }
 
-// Grid point g of a grid `size` wide around `center`, with g = i * grid_size + j and i along x.
-// From getNearbyPoints, which lays the same grid in a conditioned frame: a shift and one scale,
-// which cancel
+// Grid point g of a grid `size` wide around `center`, with g = i * grid_size + j and i along x
 inline Point grid_point(const CenterSearch& search, Point center, float size, int g) {
     const float step = size * search.axis / (search.grid_size - 1);
     const int middle = (search.grid_size - 1) / 2;
 
     const int i = g / search.grid_size;
     const int j = g % search.grid_size;
-    return {center.x + (i - middle) * step, center.y + (j - middle) * step};
+    return center + Point{float(i - middle), float(j - middle)} * step;
 }
 
-// The cost of a center at `point`. Copied from costFunctionGlob, with the cost from per-sample sums
-// instead of pairs of cuts
-// Steps:
-// - Reads the signal along every cut that stays in the image at this point. Checking its two ends
-//   is not enough: a cut that crosses the line the homography sends to infinity leaves the image
-//   between them
-// - Sums each sample and its square over those n cuts
-// - The mean of the squared differences over all n(n-1)/2 pairs of cuts is then
-//   sum_k (n * squares_k - sums_k^2) / pairs
+// The cost of a center at `point`: how much the signals of the cuts differ. At the true center
+// every cut crosses the rings at the same fractions of its length, so all signals are the same.
 // Conditions:
 // - `unreadable` if fewer than two cuts are in the image
 inline float cost(const CenterSearch& search, Image image, Point point) {
@@ -255,10 +261,13 @@ inline float cost(const CenterSearch& search, Image image, Point point) {
     int n = 0;
     for (int cut = 0; cut < search.cut_count; ++cut) {
         const Line line = line_of(search, inverted, cut);
+
         float signal[max_samples];
         if (!read_signal(image, homography, line, search.sample_count, signal)) {
+            // Continues to next line, can happen for example if CCTag is partly out of the image
             continue;
         }
+
         for (int k = 0; k < search.sample_count; ++k) {
             sums[k] += signal[k];
             squares[k] += signal[k] * signal[k];
@@ -269,17 +278,19 @@ inline float cost(const CenterSearch& search, Image image, Point point) {
         return unreadable;
     }
 
+    // Sums the squared differences between every pair of cutsp
     float total = 0.f;
     for (int k = 0; k < search.sample_count; ++k) {
         total += float(n) * squares[k] - sums[k] * sums[k];
     }
+
+    // Averaged over the pairs
     const int pairs = n * (n - 1) / 2;
-    // Rounding can leave the sum just below zero where the cuts agree, which pairs never do
     return std::max(total, 0.f) / float(pairs);
 }
 
 // Moves the center to the best point of its grid, given the cost of every point: the lowest cost,
-// the first point on a tie. Copied from imageCenterOptimizationGlob
+// the first point on a tie.
 // Conditions:
 // - Not `found` if every point of the grid is unreadable. The center stays where it was
 inline void
@@ -298,7 +309,7 @@ move_to_best(const CenterSearch& search, CenterResult& result, const float* cost
     }
 }
 
-/// The result before the first grid: found, at the start, with no residual yet
+/// The initial result before the first grid
 inline CenterResult first_result(const CenterSearch& search) {
     CenterResult result = {};
     result.found = true;
