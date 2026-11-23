@@ -13,65 +13,51 @@ namespace cctag {
 namespace portable {
 
 // Searches the imaged center of every candidate on level 0
-// - The center of every candidate lives in `results` between the launches
+// - The grid of every candidate lives in `grids` between the launches
 // - `iterations` is the most any candidate takes. One that takes fewer, or has no readable grid,
 //   sits the rest out
 // - The work-groups only spread the grid points: a group per row runs well on both devices, while
 //   a plain range puts every point of the frame in one or two blocks on the GPU
 // Steps, per iteration:
-// - Takes the cost of every grid point of every candidate into `costs`
-// - Moves the center of every candidate to the best point of its grid, and halves the grid
+// - Takes the cost of every point of every grid into `costs`
+// - Narrows every grid around its point of lowest cost
 void search_centers(
     sycl::queue& queue,
     const Level& level,
     const CenterSearch* searches,
-    CenterResult* results,
+    Grid* grids,
     float* costs,
     int count,
-    int grid_size,
-    float neighbour_size,
+    int side,
     int iterations
 ) {
     const Label label("center");
     const Image image = {level.source, int(level.width), int(level.height), int(level.width)};
-    const int points = grid_size * grid_size;
+    const int points = side * side;
 
-    // Starts with every candidate's center at its ellipse center
-    // Parallel for all candidates
-    queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-        results[id] = first_result(searches[id]);
-    });
-
-    float size = neighbour_size;
     for (int iteration = 0; iteration < iterations; ++iteration) {
-        // Step 1: the cost of every point in a grid `size` wide around each candidate's center
+        // Step 1: the cost of every point of every grid
         // Parallel for all grid points of all candidates, one work-group per row of a grid
-        const auto grids = sycl::nd_range<1>(count * points, grid_size);
-        queue.parallel_for(grids, [=](sycl::nd_item<1> item) {
+        const auto every_point = sycl::nd_range<1>(count * points, side);
+        queue.parallel_for(every_point, [=](sycl::nd_item<1> item) {
             const int point = item.get_global_id(0);
             const int candidate = point / points;
             const int g = point % points;
 
-            const CenterSearch& search = searches[candidate];
-            const CenterResult& result = results[candidate];
-
-            // Skips a candidate whose grid is already fine enough, or that had no readable grid
-            if (iteration < search.iterations && result.found) {
-                costs[point] = cost(search, image, grid_point(search, result.center, size, g));
+            const Grid& grid = grids[candidate];
+            if (grid.searching()) {
+                costs[point] = cost(searches[candidate], image, grid.point(g));
             }
         });
 
-        // Finally moves each candidate's center to the point of its grid with the lowest cost
+        // Step 2: every grid narrows around its best point
         // Parallel for all candidates
         queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-            const CenterSearch& search = searches[id];
-            if (iteration < search.iterations && results[id].found) {
-                move_to_best(search, results[id], costs + id[0] * points, size);
+            Grid& grid = grids[id];
+            if (grid.searching()) {
+                grid.narrow(costs + id[0] * points);
             }
         });
-
-        // The next grid is half as wide around the new center
-        size /= float((grid_size - 1) / 2);
     }
 }
 

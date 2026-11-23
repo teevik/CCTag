@@ -25,7 +25,7 @@ enum class Mark : std::uint8_t {
 struct Pipeline;
 
 struct CenterSearch;
-struct CenterResult;
+struct Grid;
 
 /// The pipeline of a pipe id, created on first use
 Pipeline& pipeline(int pipe_id);
@@ -44,12 +44,12 @@ void run(
 /// Runs hysteresis on every level
 void hysteresis(Pipeline& pipeline);
 
-/// Searches the imaged center of `count` candidates on level 0. Copies the searches to the device
-/// and the results back
+/// Searches the imaged center of `count` candidates on level 0, starting from their first grids.
+/// Copies the searches and grids to the device and the grids back
 void search_centers(
     Pipeline& pipeline,
     const CenterSearch* searches,
-    CenterResult* results,
+    Grid* grids,
     std::size_t count
 );
 

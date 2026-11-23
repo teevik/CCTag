@@ -27,8 +27,8 @@
 
 namespace {
 
-using cctag::portable::CenterResult;
 using cctag::portable::CenterSearch;
+using cctag::portable::Grid;
 using cctag::portable::Level;
 using cctag::portable::Mark;
 using Json = nlohmann::ordered_json;
@@ -81,8 +81,9 @@ int main(int argc, char** argv) {
     app.add_option(
         "--searches",
         searches_path,
-        "The candidates of center: CenterSearch structs one after another, as the detector writes "
-        "them to the file CCTAG_PORTABLE_CENTER_DUMP names"
+        "The candidates of center: their CenterSearch structs and then their first Grid structs, "
+        "as "
+        "the detector writes them to the file CCTAG_PORTABLE_CENTER_DUMP names"
     );
     CLI11_PARSE(app, argc, argv);
 
@@ -155,44 +156,52 @@ int main(int argc, char** argv) {
 
     // The candidates of one frame, in device memory as Pipeline.cpp has them
     std::vector<CenterSearch> searches;
+    std::vector<Grid> grids;
     if (stage == Stage::center) {
+        constexpr std::size_t candidate_size = sizeof(CenterSearch) + sizeof(Grid);
         std::ifstream in(searches_path, std::ios::binary | std::ios::ate);
-        if (in && in.tellg() % sizeof(CenterSearch) == 0) {
-            searches.resize(std::size_t(in.tellg()) / sizeof(CenterSearch));
+        if (in && in.tellg() % candidate_size == 0) {
+            searches.resize(std::size_t(in.tellg()) / candidate_size);
+            grids.resize(searches.size());
             in.seekg(0);
             in.read(
                 reinterpret_cast<char*>(searches.data()),
                 searches.size() * sizeof(CenterSearch)
             );
+            in.read(reinterpret_cast<char*>(grids.data()), grids.size() * sizeof(Grid));
         }
         if (searches.empty()) {
             std::cerr << "no candidates in --searches " << searches_path << "\n";
             return 1;
         }
-        // The file is raw structs, so one written before CenterSearch changed reads as garbage
-        for (const CenterSearch& search : searches) {
-            if (search.cut_count < 0
-                || search.cut_count > cctag::portable::max_cuts
-                || search.sample_count < 2
-                || search.sample_count > cctag::portable::max_samples
-                || search.grid_size != searches[0].grid_size
-                || search.grid_size < 3
-                || search.grid_size > cctag::portable::max_grid_size) {
+        // The file is raw structs, so one written before CenterSearch or Grid changed reads as
+        // garbage
+        for (std::size_t i = 0; i < searches.size(); ++i) {
+            const auto& cuts = searches[i].cuts;
+            const Grid& grid = grids[i];
+            if (cuts.count < 0
+                || cuts.count > cctag::portable::max_cuts
+                || cuts.sample_count < 2
+                || cuts.sample_count > cctag::portable::max_samples
+                || grid.side != grids[0].side
+                || grid.side < 3
+                || grid.side > cctag::portable::max_grid_size
+                || grid.remaining < 0
+                || !grid.found) {
                 std::cerr << "--searches " << searches_path << " is stale, write it again\n";
                 return 1;
             }
         }
     }
     const int search_count = searches.size();
-    auto* device_searches = sycl::malloc_device<CenterSearch>(searches.size(), queue);
-    auto* device_results = sycl::malloc_device<CenterResult>(searches.size(), queue);
-    int grid_size = 0;
+    const int side = grids.empty() ? 0 : grids[0].side;
     int iterations = 0;
-    for (const CenterSearch& search : searches) {
-        grid_size = search.grid_size;
-        iterations = std::max(iterations, search.iterations);
+    for (const Grid& grid : grids) {
+        iterations = std::max(iterations, grid.remaining);
     }
-    auto* device_costs = sycl::malloc_device<float>(searches.size() * grid_size * grid_size, queue);
+    auto* device_searches = sycl::malloc_device<CenterSearch>(searches.size(), queue);
+    auto* device_grids = sycl::malloc_device<Grid>(grids.size(), queue);
+    auto* device_costs = sycl::malloc_device<float>(searches.size() * side * side, queue);
     queue.memcpy(device_searches, searches.data(), searches.size() * sizeof(CenterSearch));
 
     // The timed stage on every level, as run() does
@@ -218,15 +227,16 @@ int main(int argc, char** argv) {
                 }
                 break;
             case Stage::center:
+                // Every call starts from the first grids, as a frame does
+                queue.memcpy(device_grids, grids.data(), grids.size() * sizeof(Grid));
                 cctag::portable::search_centers(
                     queue,
                     levels[0],
                     device_searches,
-                    device_results,
+                    device_grids,
                     device_costs,
                     search_count,
-                    grid_size,
-                    searches[0].neighbour_size,
+                    side,
                     iterations
                 );
                 break;

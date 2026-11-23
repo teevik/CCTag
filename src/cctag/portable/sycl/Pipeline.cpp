@@ -34,10 +34,10 @@ struct Pipeline {
     Mark* maps = nullptr;
     /// The union-find forests of every level, one after another
     std::int32_t* parents = nullptr;
-    /// The inputs, results and grid costs of the center search, room for `center_capacity`
+    /// The inputs, grids and grid costs of the center search, room for `center_capacity`
     /// candidates
     CenterSearch* searches = nullptr;
-    CenterResult* results = nullptr;
+    Grid* grids = nullptr;
     float* costs = nullptr;
     std::size_t center_capacity = 0;
 };
@@ -62,8 +62,8 @@ void release(Pipeline& pipeline) {
     pipeline.parents = nullptr;
     sycl::free(pipeline.searches, pipeline.queue);
     pipeline.searches = nullptr;
-    sycl::free(pipeline.results, pipeline.queue);
-    pipeline.results = nullptr;
+    sycl::free(pipeline.grids, pipeline.queue);
+    pipeline.grids = nullptr;
     sycl::free(pipeline.costs, pipeline.queue);
     pipeline.costs = nullptr;
     pipeline.center_capacity = 0;
@@ -170,7 +170,7 @@ void hysteresis(Pipeline& pipeline) {
 void search_centers(
     Pipeline& pipeline,
     const CenterSearch* searches,
-    CenterResult* results,
+    Grid* grids,
     std::size_t count
 ) {
     if (count == 0) {
@@ -178,37 +178,37 @@ void search_centers(
     }
 
     auto& queue = pipeline.queue;
-    const int grid_size = searches[0].grid_size;
+    const int side = grids[0].side;
 
     // Grows with the most candidates a frame has had
     if (count > pipeline.center_capacity) {
         sycl::free(pipeline.searches, queue);
-        sycl::free(pipeline.results, queue);
+        sycl::free(pipeline.grids, queue);
         sycl::free(pipeline.costs, queue);
         pipeline.searches = sycl::malloc_device<CenterSearch>(count, queue);
-        pipeline.results = sycl::malloc_device<CenterResult>(count, queue);
-        pipeline.costs = sycl::malloc_device<float>(count * grid_size * grid_size, queue);
+        pipeline.grids = sycl::malloc_device<Grid>(count, queue);
+        pipeline.costs = sycl::malloc_device<float>(count * side * side, queue);
         pipeline.center_capacity = count;
     }
 
     int iterations = 0;
     for (std::size_t i = 0; i < count; ++i) {
-        iterations = std::max(iterations, searches[i].iterations);
+        iterations = std::max(iterations, grids[i].remaining);
     }
 
     queue.memcpy(pipeline.searches, searches, count * sizeof(CenterSearch));
+    queue.memcpy(pipeline.grids, grids, count * sizeof(Grid));
     search_centers(
         queue,
         pipeline.levels[0],
         pipeline.searches,
-        pipeline.results,
+        pipeline.grids,
         pipeline.costs,
         count,
-        grid_size,
-        searches[0].neighbour_size,
+        side,
         iterations
     );
-    queue.memcpy(results, pipeline.results, count * sizeof(CenterResult)).wait();
+    queue.memcpy(grids, pipeline.grids, count * sizeof(Grid)).wait();
 }
 
 void download_source(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst) {

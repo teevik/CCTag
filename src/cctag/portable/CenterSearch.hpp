@@ -25,8 +25,11 @@ constexpr int max_cuts = 32;
 /// The most samples along a cut
 constexpr int max_samples = 128;
 
-/// The most points along one side of the grid
+/// The most points along one side of a grid
 constexpr int max_grid_size = 8;
+
+/// The cost of a center with fewer than two cuts in the image, above any other cost
+constexpr float unreadable = std::numeric_limits<float>::max();
 
 /// A 3x3 matrix, row by row
 struct Matrix {
@@ -68,54 +71,6 @@ inline Point& operator+=(Point& a, Point b) {
     return a = a + b;
 }
 
-/// A cut in the marker plane for one homography: its first sample and the step to the next
-struct Line {
-    Point start;
-    Point step;
-};
-
-/// What the center search of one candidate needs, prepared on the host
-struct CenterSearch {
-    /// The diagonal of the outer ellipse in its canonical form
-    float q11;
-    float q22;
-    float q33;
-    /// From the image to the canonical frame of the outer ellipse
-    Matrix to_canonic;
-    /// From the canonical frame back to the image
-    Matrix from_canonic;
-    /// The larger semi-axis of the outer ellipse
-    float axis;
-
-    /// The center the first grid is laid around
-    Point start;
-    /// The width of the first grid, relative to `axis`
-    float neighbour_size;
-    /// Each iteration halves the grid
-    int iterations;
-    /// Points along one side of the grid
-    int grid_size;
-
-    /// Where the signal starts along a cut, as a fraction of the cut
-    float signal_begin;
-    int sample_count;
-    int cut_count;
-    /// Where each cut ends, on the outer ellipse
-    Point cut_stops[max_cuts];
-};
-
-/// What the center search found for one candidate
-struct CenterResult {
-    /// False when an iteration had no grid point with two cuts in the image
-    bool found;
-    Point center;
-    /// The cost at `center`
-    float residual;
-};
-
-/// The cost of a grid point with fewer than two cuts in the image, above any other cost
-constexpr float unreadable = std::numeric_limits<float>::max();
-
 /// Applies a homography to a point. Copied from applyHomography in Identification.hpp
 inline Point apply(const Matrix& h, Point p) {
     const float u = h.m[0][0] * p.x + h.m[0][1] * p.y + h.m[0][2];
@@ -133,6 +88,29 @@ inline Matrix multiply(const Matrix& a, const Matrix& b) {
         }
     }
     return c;
+}
+
+// The inverse of a matrix from its cofactors
+inline Matrix inverse(const Matrix& a) {
+    const auto cofactor = [&](int i, int j) -> float {
+        const int i1 = (i + 1) % 3;
+        const int i2 = (i + 2) % 3;
+        const int j1 = (j + 1) % 3;
+        const int j2 = (j + 2) % 3;
+        return a.m[i1][j1] * a.m[i2][j2] - a.m[i1][j2] * a.m[i2][j1];
+    };
+
+    const float det =
+        a.m[0][0] * cofactor(0, 0) + a.m[0][1] * cofactor(0, 1) + a.m[0][2] * cofactor(0, 2);
+    const float inverted_det = 1.f / det;
+
+    Matrix b;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            b.m[i][j] = cofactor(j, i) * inverted_det;
+        }
+    }
+    return b;
 }
 
 /// Whether a sample at p is in the image. Copied from extractSignalUsingHomography
@@ -159,14 +137,55 @@ inline float pixel(Image image, Point p) {
     return (p0[0] * w1 + p0[1] * w2 + p0[image.step] * w3 + p0[image.step + 1] * w4) / 2;
 }
 
-// The homography from the marker plane to the image that maps the marker center to `center` and
-// the unit circle to the outer ellipse
-inline Matrix homography_at(const CenterSearch& search, Point center) {
-    const float q11 = search.q11;
-    const float q22 = search.q22;
-    const float q33 = search.q33;
+/// The outer ellipse of a candidate in its canonical form
+struct OuterEllipse {
+    /// The diagonal of the canonical form
+    float q11;
+    float q22;
+    float q33;
+    /// From the image to the canonical frame
+    Matrix to_canonic;
+    /// From the canonical frame back to the image
+    Matrix from_canonic;
+};
 
-    const Point canonic = apply(search.to_canonic, center);
+/// The cuts of a candidate, from its center out to the outer ellipse
+struct Cuts {
+    /// Where the signal starts along a cut, as a fraction of the cut
+    float signal_begin;
+    int sample_count;
+    int count;
+    /// Where each cut ends, on the outer ellipse
+    Point stops[max_cuts];
+};
+
+/// What the center search of one candidate needs, prepared on the host
+struct CenterSearch {
+    OuterEllipse ellipse;
+    Cuts cuts;
+};
+
+/// A homography from the marker plane to the image, and back
+struct Homography {
+    Matrix matrix;
+    Matrix inverted;
+
+    Point to_image(Point p) const {
+        return apply(matrix, p);
+    }
+
+    Point to_marker(Point p) const {
+        return apply(inverted, p);
+    }
+};
+
+// The homography that maps the marker center to `center` and the unit circle to the outer ellipse
+inline Homography homography_at(const OuterEllipse& ellipse, Point center) {
+    const float q11 = ellipse.q11;
+    const float q22 = ellipse.q22;
+    const float q33 = ellipse.q33;
+
+    const Point canonic = apply(ellipse.to_canonic, center);
     const float xc = canonic.x;
     const float yc = canonic.y;
 
@@ -187,136 +206,136 @@ inline Matrix homography_at(const CenterSearch& search, Point center) {
         }
     }
 
-    return multiply(search.from_canonic, h);
+    const Matrix matrix = multiply(ellipse.from_canonic, h);
+    return {matrix, inverse(matrix)};
 }
 
-// The inverse of a matrix from its cofactors
-inline Matrix inverse(const Matrix& a) {
-    const auto cofactor = [&](int i, int j) -> float {
-        const int i1 = (i + 1) % 3;
-        const int i2 = (i + 2) % 3;
-        const int j1 = (j + 1) % 3;
-        const int j2 = (j + 2) % 3;
-        return a.m[i1][j1] * a.m[i2][j2] - a.m[i1][j2] * a.m[i2][j1];
-    };
-
-    const float det =
-        a.m[0][0] * cofactor(0, 0) + a.m[0][1] * cofactor(0, 1) + a.m[0][2] * cofactor(0, 2);
-    const float inverted_det = 1.f / det;
-
-    Matrix b;
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) {
-            b.m[i][j] = cofactor(j, i) * inverted_det;
-        }
-    }
-    return b;
-}
-
-// Where a cut lies in the marker plane
-// - Its stop on the outer ellipse goes back through the inverse homography
+// Reads the signal along a cut into `signal`, stepping in the marker plane
+// Conditions:
+// - False at the first sample outside the image
+// Steps:
+// - The cut's stop on the outer ellipse goes back to the marker plane
 // - It starts at `signal_begin` of the way from the marker center to the stop
-inline Line line_of(const CenterSearch& search, const Matrix& inverse, int cut) {
-    const Point stop = apply(inverse, search.cut_stops[cut]);
-    const Point start = stop * search.signal_begin;
-    return {start, (stop - start) / (search.sample_count - 1.f)};
-}
-
-// Reads the signal along a line, stepping in the marker plane, and stops at the first sample
-// outside the image
 inline bool
-read_signal(Image image, const Matrix& homography, const Line& line, int count, float* signal) {
-    Point p = line.start;
-    for (int i = 0; i < count; ++i) {
-        const Point sample = apply(homography, p);
+read_cut(const Cuts& cuts, int cut, const Homography& homography, Image image, float* signal) {
+    const Point stop = homography.to_marker(cuts.stops[cut]);
+    const Point start = stop * cuts.signal_begin;
+    const Point step = (stop - start) / (cuts.sample_count - 1.f);
+
+    Point p = start;
+    for (int i = 0; i < cuts.sample_count; ++i) {
+        const Point sample = homography.to_image(p);
         if (!inside(image, sample)) {
             return false;
         }
         signal[i] = pixel(image, sample);
-        p += line.step;
+        p += step;
     }
     return true;
 }
 
-// Grid point g of a grid `size` wide around `center`, with g = i * grid_size + j and i along x
-inline Point grid_point(const CenterSearch& search, Point center, float size, int g) {
-    const float step = size * search.axis / (search.grid_size - 1);
-    const int middle = (search.grid_size - 1) / 2;
-
-    const int i = g / search.grid_size;
-    const int j = g % search.grid_size;
-    return center + Point{float(i - middle), float(j - middle)} * step;
-}
-
-// The cost of a center at `point`: how much the signals of the cuts differ. At the true center
-// every cut crosses the rings at the same fractions of its length, so all signals are the same.
-// Conditions:
-// - `unreadable` if fewer than two cuts are in the image
-inline float cost(const CenterSearch& search, Image image, Point point) {
-    const Matrix homography = homography_at(search, point);
-    const Matrix inverted = inverse(homography);
-
+/// How much the signals of the cuts differ, kept as the sum and sum of squares of each sample
+struct Agreement {
+    int sample_count;
+    int signals = 0;
     float sums[max_samples] = {};
     float squares[max_samples] = {};
-    int n = 0;
-    for (int cut = 0; cut < search.cut_count; ++cut) {
-        const Line line = line_of(search, inverted, cut);
 
-        float signal[max_samples];
-        if (!read_signal(image, homography, line, search.sample_count, signal)) {
-            // Continues to next line, can happen for example if CCTag is partly out of the image
-            continue;
-        }
-
-        for (int k = 0; k < search.sample_count; ++k) {
+    void add(const float* signal) {
+        for (int k = 0; k < sample_count; ++k) {
             sums[k] += signal[k];
             squares[k] += signal[k] * signal[k];
         }
-        ++n;
-    }
-    if (n < 2) {
-        return unreadable;
+        ++signals;
     }
 
-    // Sums the squared differences between every pair of cutsp
-    float total = 0.f;
-    for (int k = 0; k < search.sample_count; ++k) {
-        total += float(n) * squares[k] - sums[k] * sums[k];
+    // The squared differences between every pair of signals, averaged over the pairs
+    // Conditions:
+    // - `unreadable` with fewer than two signals
+    float cost() const {
+        if (signals < 2) {
+            return unreadable;
+        }
+
+        float total = 0.f;
+        for (int k = 0; k < sample_count; ++k) {
+            total += float(signals) * squares[k] - sums[k] * sums[k];
+        }
+
+        const int pairs = signals * (signals - 1) / 2;
+        return std::max(total, 0.f) / float(pairs);
     }
+};
 
-    // Averaged over the pairs
-    const int pairs = n * (n - 1) / 2;
-    return std::max(total, 0.f) / float(pairs);
-}
-
-// Moves the center to the best point of its grid, given the cost of every point: the lowest cost,
-// the first point on a tie.
+// The cost of a center at `center`: how much the signals of the cuts differ. At the true center
+// every cut crosses the rings at the same fractions of its length, so all signals are the same.
 // Conditions:
-// - Not `found` if every point of the grid is unreadable. The center stays where it was
-inline void
-move_to_best(const CenterSearch& search, CenterResult& result, const float* costs, float size) {
-    int best = 0;
-    for (int g = 1; g < search.grid_size * search.grid_size; ++g) {
-        if (costs[g] < costs[best]) {
-            best = g;
+// - Leaves out the cuts that leave the image, as when the marker is partly outside it
+inline float cost(const CenterSearch& search, Image image, Point center) {
+    const Homography homography = homography_at(search.ellipse, center);
+
+    Agreement agreement = {search.cuts.sample_count};
+    for (int cut = 0; cut < search.cuts.count; ++cut) {
+        float signal[max_samples];
+        if (read_cut(search.cuts, cut, homography, image, signal)) {
+            agreement.add(signal);
         }
     }
+    return agreement.cost();
+}
 
-    result.residual = costs[best];
-    result.found = costs[best] < unreadable;
-    if (result.found) {
-        result.center = grid_point(search, result.center, size, best);
+/// The grid of points a candidate's center is searched among, which narrows every iteration
+struct Grid {
+    /// The point in the middle, the best center so far
+    Point center;
+    /// The width, relative to `axis`
+    float size;
+    /// The larger semi-axis of the outer ellipse
+    float axis;
+    /// Points along one side
+    int side;
+    /// Iterations left until the grid is fine enough
+    int remaining;
+    /// The cost at `center`
+    float residual;
+    /// False when a grid had no point with two cuts in the image
+    bool found;
+
+    /// Whether the search still narrows this grid
+    bool searching() const {
+        return found && remaining > 0;
     }
-}
 
-/// The initial result before the first grid
-inline CenterResult first_result(const CenterSearch& search) {
-    CenterResult result = {};
-    result.found = true;
-    result.center = search.start;
-    result.residual = unreadable;
-    return result;
-}
+    /// Point g, with g = i * side + j and i along x
+    Point point(int g) const {
+        const float step = size * axis / (side - 1);
+        const int middle = (side - 1) / 2;
+
+        const int i = g / side;
+        const int j = g % side;
+        return center + Point{float(i - middle), float(j - middle)} * step;
+    }
+
+    // Narrows the grid around its point of lowest cost, the first one on a tie
+    // Conditions:
+    // - Not `found` if every point is unreadable. The center stays where it was
+    void narrow(const float* costs) {
+        int best = 0;
+        for (int g = 1; g < side * side; ++g) {
+            if (costs[g] < costs[best]) {
+                best = g;
+            }
+        }
+
+        residual = costs[best];
+        found = residual < unreadable;
+        if (found) {
+            center = point(best);
+        }
+        size /= float((side - 1) / 2);
+        --remaining;
+    }
+};
 
 } // namespace portable
 } // namespace cctag
