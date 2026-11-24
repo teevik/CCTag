@@ -44,6 +44,9 @@ void run(
 /// Runs hysteresis on every level
 void hysteresis(Pipeline& pipeline);
 
+/// Thins the edges of every level
+void thin(Pipeline& pipeline);
+
 /// Searches the imaged center of `count` candidates on level 0, starting from their first grids.
 /// Copies the searches and grids to the device and the grids back
 void search_centers(
@@ -61,6 +64,9 @@ void download_gradient(Pipeline& pipeline, std::uint32_t level, std::int16_t* dx
 
 /// Copies the edge map of a level into host memory
 void download_map(Pipeline& pipeline, std::uint32_t level, Mark* dst);
+
+/// Copies the thinned edges of a level into host memory
+void download_edges(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst);
 
 } // namespace portable
 } // namespace cctag

@@ -38,6 +38,7 @@ enum class Stage {
     gradient,
     suppress,
     hysteresis,
+    thin,
     center
 };
 
@@ -46,6 +47,7 @@ const std::map<std::string, Stage> stage_names = {
     {"gradient", Stage::gradient},
     {"suppress", Stage::suppress},
     {"hysteresis", Stage::hysteresis},
+    {"thin", Stage::thin},
     {"center", Stage::center},
 };
 
@@ -136,6 +138,7 @@ int main(int argc, char** argv) {
              sycl::malloc_device<std::int16_t>(size, queue),
              maps + first,
              parents + first,
+             sycl::malloc_device<std::uint8_t>(size, queue),
              first}
         );
         first += size;
@@ -148,10 +151,16 @@ int main(int argc, char** argv) {
         cctag::portable::downsample(queue, levels[i - 1], levels[i]);
     }
 
-    if (stage == Stage::suppress || stage == Stage::hysteresis) {
+    if (stage == Stage::suppress || stage == Stage::hysteresis || stage == Stage::thin) {
         for (const auto& level : levels) {
             cctag::portable::gradient(queue, level, intermediate);
         }
+    }
+    if (stage == Stage::thin) {
+        for (const auto& level : levels) {
+            cctag::portable::suppress(queue, level, canny_low, canny_high);
+        }
+        cctag::portable::hysteresis(queue, levels);
     }
 
     // The candidates of one frame, in device memory as Pipeline.cpp has them
@@ -224,6 +233,15 @@ int main(int argc, char** argv) {
                 }
                 if (stage == Stage::hysteresis) {
                     cctag::portable::hysteresis(queue, levels);
+                }
+                break;
+            case Stage::thin:
+                for (const auto& level : levels) {
+                    cctag::portable::thin(
+                        queue,
+                        level,
+                        reinterpret_cast<std::uint8_t*>(intermediate)
+                    );
                 }
                 break;
             case Stage::center:

@@ -51,6 +51,7 @@ void release(Pipeline& pipeline) {
         sycl::free(level.source, pipeline.queue);
         sycl::free(level.dx, pipeline.queue);
         sycl::free(level.dy, pipeline.queue);
+        sycl::free(level.edges, pipeline.queue);
     }
     pipeline.levels.clear();
 
@@ -104,6 +105,7 @@ void allocate(Pipeline& pipeline, std::uint32_t width, std::uint32_t height, std
                 .dy = sycl::malloc_device<std::int16_t>(size, pipeline.queue),
                 .map = pipeline.maps + first,
                 .parent = pipeline.parents + first,
+                .edges = sycl::malloc_device<std::uint8_t>(size, pipeline.queue),
                 .first = first
             }
         );
@@ -165,6 +167,14 @@ void run(
 
 void hysteresis(Pipeline& pipeline) {
     hysteresis(pipeline.queue, pipeline.levels);
+}
+
+void thin(Pipeline& pipeline) {
+    // The intermediate image of gradient is free by now
+    auto* scratch = reinterpret_cast<std::uint8_t*>(pipeline.intermediate);
+    for (const auto& level : pipeline.levels) {
+        thin(pipeline.queue, level, scratch);
+    }
 }
 
 void search_centers(
@@ -231,6 +241,11 @@ void download_gradient(
 void download_map(Pipeline& pipeline, std::uint32_t level, Mark* dst) {
     const Level& src = pipeline.levels[level];
     pipeline.queue.memcpy(dst, src.map, src.size()).wait();
+}
+
+void download_edges(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst) {
+    const Level& src = pipeline.levels[level];
+    pipeline.queue.memcpy(dst, src.edges, src.size()).wait();
 }
 
 } // namespace portable

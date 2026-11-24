@@ -59,6 +59,8 @@ struct Level {
     Mark* map;
     /// Part of the union-find forest of the whole frame, used by hysteresis
     std::int32_t* parent;
+    /// 255 on the thinned edges, else 0
+    std::uint8_t* edges;
     /// The frame index of the first pixel, its index in the map and forest of the whole frame
     std::uint32_t first;
 
@@ -82,6 +84,9 @@ struct Level {
     Plane<std::int32_t> parent_plane() const {
         return {parent, width, height};
     }
+    Plane<std::uint8_t> edges_plane() const {
+        return {edges, width, height};
+    }
 };
 
 /// 01: Halves an image by averaging every 2x2 block
@@ -95,6 +100,9 @@ void suppress(sycl::queue& queue, const Level& level, float low, float high);
 
 /// 04: Canny hysteresis on every level of the frame at once
 void hysteresis(sycl::queue& queue, std::span<const Level> levels);
+
+/// 05: Thins the edges of a level to lines one pixel wide
+void thin(sycl::queue& queue, const Level& level, std::uint8_t* scratch);
 
 /// 08: Searches the imaged center of `count` candidates on level 0, in device memory. `costs` has
 /// room for every point of every grid, and `iterations` is the most a candidate takes

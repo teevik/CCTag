@@ -8,6 +8,7 @@ set(CCTAG_PORTABLE_SYCL_SOURCES
     02_Gradient.cpp
     03_Suppress.cpp
     04_Hysteresis.cpp
+    05_Thin.cpp
     08_Center.cpp)
 add_library(cctag_portable OBJECT ${CCTAG_PORTABLE_SYCL_SOURCES})
 set_target_properties(cctag_portable PROPERTIES

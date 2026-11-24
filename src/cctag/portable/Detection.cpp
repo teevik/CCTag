@@ -13,7 +13,6 @@
 #include <cctag/Probe.hpp>
 #include <cctag/Types.hpp>
 #include <cctag/Vote.hpp>
-#include <cctag/filter/thinning.hpp>
 #include <cctag/portable/Detection.hpp>
 #include <cctag/portable/Identify.hpp>
 #include <cctag/portable/Label.hpp>
@@ -138,35 +137,30 @@ void detect(
         }
     }
     hysteresis(pipe);
+    thin(pipe);
 
-    // TODO: Thinning in SYCL
     std::vector<HostLevel> levels;
     int width = gray_src.cols;
     int height = gray_src.rows;
     for (int i = 0; i < level_count; ++i) {
-        const Label label("download and thin");
+        const Label label("download");
         levels.push_back(
             {cv::Mat(height, width, CV_8UC1),
              cv::Mat(height, width, CV_16SC1),
              cv::Mat(height, width, CV_16SC1),
-             cv::Mat()}
+             cv::Mat(height, width, CV_8UC1)}
         );
         HostLevel& level = levels.back();
         download_source(pipe, i, level.src.data);
         download_gradient(pipe, i, level.dx.ptr<std::int16_t>(), level.dy.ptr<std::int16_t>());
-        cv::Mat map(height, width, CV_8UC1);
-        download_map(pipe, i, map.ptr<Mark>());
+        download_edges(pipe, i, level.edges.data);
         if (probe) {
+            cv::Mat map(height, width, CV_8UC1);
+            download_map(pipe, i, map.ptr<Mark>());
             probe->pyramid(i, plane(level.src));
             probe->gradient(i, plane(level.dx), plane(level.dy));
             probe->stage("suppress", i, plane(suppressed[i]));
             probe->stage("hysteresis", i, plane(map));
-        }
-        level.edges = map == int(Mark::strong);
-        // thin reads the border of temp but never writes it
-        cv::Mat temp = cv::Mat::zeros(height, width, CV_8UC1);
-        thin(level.edges, temp);
-        if (probe) {
             probe->edges(i, plane(level.edges));
         }
         width /= 2;
