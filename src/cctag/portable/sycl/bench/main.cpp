@@ -7,6 +7,7 @@
  */
 // Times one stage of the portable pipeline in isolation
 #include <cctag/portable/CenterSearch.hpp>
+#include <cctag/portable/sycl/Frame.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 #include <CLI/CLI.hpp>
@@ -28,9 +29,9 @@
 namespace {
 
 using cctag::portable::CenterSearch;
+using cctag::portable::DeviceArray;
 using cctag::portable::Grid;
 using cctag::portable::Level;
-using cctag::portable::Mark;
 using Json = nlohmann::ordered_json;
 
 enum class Stage {
@@ -116,34 +117,9 @@ int main(int argc, char** argv) {
         });
     };
 
-    // The maps and forests are one buffer each, as in Pipeline.cpp
-    std::size_t frame_size = 0;
-    for (std::uint32_t i = 0; i < level_count; ++i) {
-        frame_size += std::size_t(image.cols >> i) * (image.rows >> i);
-    }
-    auto* maps = sycl::malloc_device<Mark>(frame_size, queue);
-    auto* parents = sycl::malloc_device<std::int32_t>(frame_size, queue);
-
-    std::vector<Level> levels;
-    std::uint32_t width = image.cols;
-    std::uint32_t height = image.rows;
-    std::uint32_t first = 0;
-    for (std::uint32_t i = 0; i < level_count; ++i, width /= 2, height /= 2) {
-        const auto size = std::size_t(width) * height;
-        levels.push_back(
-            {width,
-             height,
-             sycl::malloc_device<std::uint8_t>(size, queue),
-             sycl::malloc_device<std::int16_t>(size, queue),
-             sycl::malloc_device<std::int16_t>(size, queue),
-             maps + first,
-             parents + first,
-             sycl::malloc_device<std::uint8_t>(size, queue),
-             first}
-        );
-        first += size;
-    }
-    auto* intermediate = sycl::malloc_device<float>(std::size_t(image.cols) * image.rows, queue);
+    cctag::portable::Frame frame(queue, image.cols, image.rows, level_count);
+    const auto& levels = frame.levels;
+    float* intermediate = frame.scratch.data();
 
     // The stages before the timed one, as run() does
     queue.memcpy(levels[0].source, image.data, std::size_t(image.cols) * image.rows);
@@ -208,10 +184,10 @@ int main(int argc, char** argv) {
     for (const Grid& grid : grids) {
         iterations = std::max(iterations, grid.remaining);
     }
-    auto* device_searches = sycl::malloc_device<CenterSearch>(searches.size(), queue);
-    auto* device_grids = sycl::malloc_device<Grid>(grids.size(), queue);
-    auto* device_costs = sycl::malloc_device<float>(searches.size() * side * side, queue);
-    queue.memcpy(device_searches, searches.data(), searches.size() * sizeof(CenterSearch));
+    DeviceArray<CenterSearch> device_searches(queue);
+    DeviceArray<Grid> device_grids(queue, grids.size());
+    DeviceArray<float> device_costs(queue, searches.size() * side * side);
+    device_searches.upload(searches);
 
     // The timed stage on every level, as run() does
     const auto call = [&] {
@@ -246,13 +222,13 @@ int main(int argc, char** argv) {
                 break;
             case Stage::center:
                 // Every call starts from the first grids, as a frame does
-                queue.memcpy(device_grids, grids.data(), grids.size() * sizeof(Grid));
+                device_grids.upload(grids);
                 cctag::portable::search_centers(
                     queue,
                     levels[0],
-                    device_searches,
-                    device_grids,
-                    device_costs,
+                    device_searches.data(),
+                    device_grids.data(),
+                    device_costs.data(),
                     search_count,
                     side,
                     iterations
