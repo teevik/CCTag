@@ -203,6 +203,50 @@ int read_id(
     return reliable ? status::id_reliable : status::id_not_reliable;
 }
 
+/// A candidate marker on its way through identify
+struct Candidate {
+    CCTag* marker;
+    std::vector<ImageCut> cuts;
+    int status;
+};
+
+// The stage bench reads the searches and first grids of one frame from here, see
+// sycl/bench/main.cpp
+void dump_for_bench(const std::vector<CenterSearch>& searches, const std::vector<Grid>& grids) {
+    if (const char* path = std::getenv("CCTAG_PORTABLE_CENTER_DUMP")) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(
+            reinterpret_cast<const char*>(searches.data()),
+            searches.size() * sizeof(CenterSearch)
+        );
+        out.write(reinterpret_cast<const char*>(grids.data()), grids.size() * sizeof(Grid));
+    }
+}
+
+// Takes the center the search found and reads the candidate's ID around it
+// Conditions:
+// - Diverged if the search found no center
+int read_center_and_id(
+    Candidate& candidate,
+    const CenterSearch& search,
+    const Grid& grid,
+    Image image,
+    const CCTagMarkersBank& bank,
+    const Parameters& params
+) {
+    CCTag& marker = *candidate.marker;
+    if (!grid.found) {
+        marker.setQuality(1.f / grid.residual);
+        return status::opti_has_diverged;
+    }
+
+    marker.centerImg() = Point2d<Eigen::Vector3f>(grid.center.x, grid.center.y);
+    const Homography homography = homography_at(search.ellipse, grid.center);
+    marker.homography() = to_eigen(homography.matrix);
+    read_cuts(search, homography, image, candidate.cuts);
+    return read_id(marker, candidate.cuts, grid.residual, bank.getMarkers(), params);
+}
+
 } // namespace
 
 // Identifies every candidate marker in three parts, each with a label
@@ -217,69 +261,48 @@ void identify(
     const CCTagMarkersBank& bank,
     const Parameters& params
 ) {
-    const std::size_t count = markers.size();
-    std::vector<std::vector<ImageCut>> cuts(count);
-    std::vector<int> status(count, -1);
-
+    std::vector<Candidate> candidates;
     {
         const Label label("cut selection");
-        int i = 0;
-        for (const CCTag& marker : markers) {
-            status[i] = identification::identify_step_1(i, marker, cuts[i], src, params);
-            ++i;
+        for (CCTag& marker : markers) {
+            const int index = int(candidates.size());
+            candidates.push_back({&marker, {}, -1});
+            Candidate& candidate = candidates.back();
+            candidate.status =
+                identification::identify_step_1(index, marker, candidate.cuts, src, params);
         }
     }
 
-    const Image image = image_of(src);
-    // The candidates that reach the search, one after another, and where each marker's is
+    // The candidates whose cuts are good enough to search the center of, in the order of their
+    // searches and grids
+    std::vector<Candidate*> searched;
     std::vector<CenterSearch> searches;
     std::vector<Grid> grids;
-    std::vector<int> slot(count, -1);
     {
         const Label label("center search");
-        int i = 0;
-        for (const CCTag& marker : markers) {
-            if (status[i] == status::id_reliable) {
-                slot[i] = int(searches.size());
-                searches.push_back(prepare(marker, cuts[i]));
-                grids.push_back(first_grid(marker, params));
+        for (Candidate& candidate : candidates) {
+            if (candidate.status == status::id_reliable) {
+                searched.push_back(&candidate);
+                searches.push_back(prepare(*candidate.marker, candidate.cuts));
+                grids.push_back(first_grid(*candidate.marker, params));
             }
-            ++i;
         }
 
-        // The stage bench reads the searches and first grids of one frame from here, see
-        // sycl/bench/main.cpp
-        if (const char* path = std::getenv("CCTAG_PORTABLE_CENTER_DUMP")) {
-            std::ofstream out(path, std::ios::binary);
-            out.write(
-                reinterpret_cast<const char*>(searches.data()),
-                searches.size() * sizeof(CenterSearch)
-            );
-            out.write(reinterpret_cast<const char*>(grids.data()), grids.size() * sizeof(Grid));
-        }
-
+        dump_for_bench(searches, grids);
         search_centers(pipeline, searches.data(), grids.data(), searches.size());
     }
 
-    const Label label("ID read");
-    int i = 0;
-    for (CCTag& marker : markers) {
-        if (status[i] == status::id_reliable) {
-            const CenterSearch& search = searches[slot[i]];
-            const Grid& grid = grids[slot[i]];
-            if (grid.found) {
-                marker.centerImg() = Point2d<Eigen::Vector3f>(grid.center.x, grid.center.y);
-                const Homography homography = homography_at(search.ellipse, grid.center);
-                marker.homography() = to_eigen(homography.matrix);
-                read_cuts(search, homography, image, cuts[i]);
-                status[i] = read_id(marker, cuts[i], grid.residual, bank.getMarkers(), params);
-            } else {
-                marker.setQuality(1.f / grid.residual);
-                status[i] = status::opti_has_diverged;
-            }
+    {
+        const Label label("ID read");
+        const Image image = image_of(src);
+        for (std::size_t i = 0; i < searched.size(); ++i) {
+            searched[i]->status =
+                read_center_and_id(*searched[i], searches[i], grids[i], image, bank, params);
         }
-        marker.setStatus(status[i]);
-        ++i;
+    }
+
+    for (const Candidate& candidate : candidates) {
+        candidate.marker->setStatus(candidate.status);
     }
 }
 
