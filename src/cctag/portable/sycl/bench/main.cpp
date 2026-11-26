@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -32,6 +33,7 @@ using cctag::portable::CenterSearch;
 using cctag::portable::DeviceArray;
 using cctag::portable::Grid;
 using cctag::portable::Level;
+using cctag::portable::Point;
 using Json = nlohmann::ordered_json;
 
 enum class Stage {
@@ -57,6 +59,32 @@ constexpr float canny_high = 0.04f * 256;
 constexpr std::uint32_t level_count = 4;
 constexpr std::size_t warmup = 3;
 
+/// The radius of the circles center searches, about the size of the markers of problem 01
+constexpr float circle_radius = 60;
+
+// The center search of a circle, prepared as the detector prepares a marker's, with the cut sizes
+// of the detector's defaults
+// - The canonical form of a circle is diag(1, 1, -r^2), so the canonical frame is the image shifted
+//   to the circle's center
+// - The cuts end evenly around the circle
+CenterSearch circle_search(Point center, float radius) {
+    CenterSearch search;
+    search.ellipse.q11 = 1;
+    search.ellipse.q22 = 1;
+    search.ellipse.q33 = -radius * radius;
+    search.ellipse.to_canonic = {{{1, 0, -center.x}, {0, 1, -center.y}, {0, 0, 1}}};
+    search.ellipse.from_canonic = {{{1, 0, center.x}, {0, 1, center.y}, {0, 0, 1}}};
+
+    search.cuts.signal_begin = 0.25f;
+    search.cuts.sample_count = 100;
+    search.cuts.count = 22;
+    for (int i = 0; i < search.cuts.count; ++i) {
+        const float angle = 2 * float(M_PI) * i / search.cuts.count;
+        search.cuts.stops[i] = center + Point{std::cos(angle), std::sin(angle)} * radius;
+    }
+    return search;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -65,7 +93,7 @@ int main(int argc, char** argv) {
     std::size_t batch = 100;
     std::size_t samples = 20;
     std::string out_path;
-    std::string searches_path;
+    int candidate_count = 9;
 
     CLI::App app(
         "Times one stage of the portable SYCL pipeline on every level. Hysteresis overwrites its "
@@ -82,12 +110,13 @@ int main(int argc, char** argv) {
         ->capture_default_str();
     app.add_option("--out", out_path, "JSON Lines output");
     app.add_option(
-        "--searches",
-        searches_path,
-        "The candidates of center: their CenterSearch structs and then their first Grid structs, "
-        "as "
-        "the detector writes them to the file CCTAG_PORTABLE_CENTER_DUMP names"
-    );
+           "--candidates",
+           candidate_count,
+           "Circles center searches, in rows across the image. The time of a search does not "
+           "depend on the image, so they stand in for the detector's candidates"
+    )
+        ->check(CLI::PositiveNumber)
+        ->capture_default_str();
     CLI11_PARSE(app, argc, argv);
 
     const Stage stage = stage_names.at(stage_name);
@@ -139,44 +168,16 @@ int main(int argc, char** argv) {
         cctag::portable::hysteresis(queue, levels);
     }
 
-    // The candidates of one frame, in device memory as Pipeline.cpp has them
+    // The candidates of center, circles every 2.5 radii
     std::vector<CenterSearch> searches;
     std::vector<Grid> grids;
-    if (stage == Stage::center) {
-        constexpr std::size_t candidate_size = sizeof(CenterSearch) + sizeof(Grid);
-        std::ifstream in(searches_path, std::ios::binary | std::ios::ate);
-        if (in && in.tellg() % candidate_size == 0) {
-            searches.resize(std::size_t(in.tellg()) / candidate_size);
-            grids.resize(searches.size());
-            in.seekg(0);
-            in.read(
-                reinterpret_cast<char*>(searches.data()),
-                searches.size() * sizeof(CenterSearch)
-            );
-            in.read(reinterpret_cast<char*>(grids.data()), grids.size() * sizeof(Grid));
-        }
-        if (searches.empty()) {
-            std::cerr << "no candidates in --searches " << searches_path << "\n";
-            return 1;
-        }
-        // The file is raw structs, so one written before CenterSearch or Grid changed reads as
-        // garbage
-        for (std::size_t i = 0; i < searches.size(); ++i) {
-            const auto& cuts = searches[i].cuts;
-            const Grid& grid = grids[i];
-            if (cuts.count < 0
-                || cuts.count > cctag::portable::max_cuts
-                || cuts.sample_count < 2
-                || cuts.sample_count > cctag::portable::max_samples
-                || grid.side != grids[0].side
-                || grid.side < 3
-                || grid.side > cctag::portable::max_grid_size
-                || grid.remaining < 0
-                || !grid.found) {
-                std::cerr << "--searches " << searches_path << " is stale, write it again\n";
-                return 1;
-            }
-        }
+    const float spacing = 2.5f * circle_radius;
+    const int columns = int((image.cols - 2 * spacing) / spacing) + 1;
+    for (int i = 0; i < candidate_count; ++i) {
+        const Point center =
+            Point{float(i % columns), float(i / columns)} * spacing + Point{spacing, spacing};
+        searches.push_back(circle_search(center, circle_radius));
+        grids.push_back(cctag::portable::first_grid(center, circle_radius, 0.2f, 5));
     }
     const int search_count = searches.size();
     const int side = grids.empty() ? 0 : grids[0].side;

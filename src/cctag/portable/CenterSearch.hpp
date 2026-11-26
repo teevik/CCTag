@@ -337,6 +337,25 @@ struct Grid {
     }
 };
 
+// The first grid of a candidate, `size` wide relative to `axis` around `center`
+// - The reference narrows the grid until it is finer than 0.02 px
+inline Grid first_grid(Point center, float axis, float size, int side) {
+    Grid grid;
+    grid.center = center;
+    grid.size = size;
+    grid.axis = axis;
+    grid.side = side;
+    grid.residual = unreadable;
+    grid.found = true;
+
+    grid.remaining = 0;
+    while (size * axis > 0.02) {
+        ++grid.remaining;
+        size /= float((side - 1) / 2);
+    }
+    return grid;
+}
+
 } // namespace portable
 } // namespace cctag
 

@@ -13,8 +13,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <fstream>
 #include <list>
 #include <stdexcept>
 #include <vector>
@@ -77,27 +75,17 @@ CenterSearch prepare(const CCTag& marker, const std::vector<ImageCut>& cuts) {
 }
 
 // The first grid of a candidate, around the center of its outer ellipse
-// - The reference narrows the grid until it is finer than 0.02 px
 Grid first_grid(const CCTag& marker, const Parameters& params) {
     if (params._imagedCenterNGridSample > std::size_t(max_grid_size)) {
         throw std::invalid_argument("more grid points than Grid holds");
     }
     const Ellipse& ellipse = marker.rescaledOuterEllipse();
-    Grid grid;
-    grid.center = {marker.x(), marker.y()};
-    grid.size = params._imagedCenterNeighbourSize;
-    grid.axis = std::max(ellipse.a(), ellipse.b());
-    grid.side = int(params._imagedCenterNGridSample);
-    grid.residual = unreadable;
-    grid.found = true;
-
-    float size = grid.size;
-    grid.remaining = 0;
-    while (size * grid.axis > 0.02) {
-        ++grid.remaining;
-        size /= float((grid.side - 1) / 2);
-    }
-    return grid;
+    return portable::first_grid(
+        {marker.x(), marker.y()},
+        std::max(ellipse.a(), ellipse.b()),
+        params._imagedCenterNeighbourSize,
+        int(params._imagedCenterNGridSample)
+    );
 }
 
 // Reads the signals at the found center into the cuts for the ID read
@@ -210,19 +198,6 @@ struct Candidate {
     int status;
 };
 
-// The stage bench reads the searches and first grids of one frame from here, see
-// sycl/bench/main.cpp
-void dump_for_bench(const std::vector<CenterSearch>& searches, const std::vector<Grid>& grids) {
-    if (const char* path = std::getenv("CCTAG_PORTABLE_CENTER_DUMP")) {
-        std::ofstream out(path, std::ios::binary);
-        out.write(
-            reinterpret_cast<const char*>(searches.data()),
-            searches.size() * sizeof(CenterSearch)
-        );
-        out.write(reinterpret_cast<const char*>(grids.data()), grids.size() * sizeof(Grid));
-    }
-}
-
 // Takes the center the search found and reads the candidate's ID around it
 // Conditions:
 // - Diverged if the search found no center
@@ -288,7 +263,6 @@ void identify(
             }
         }
 
-        dump_for_bench(searches, grids);
         search_centers(pipeline, searches.data(), grids.data(), searches.size());
     }
 
