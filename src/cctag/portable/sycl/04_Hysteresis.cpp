@@ -18,36 +18,129 @@ namespace {
 
 constexpr int max_levels = 8;
 
+/// A step from a pixel to one of its neighbours
+struct Offset {
+    int dx;
+    int dy;
+};
+
+/// Left and the three above. The other four neighbours unite with the pixel themselves.
+constexpr Offset earlier_neighbours[] = {{-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
+
+/// A pixel by its frame index, and by its column and row in a level of the given width
+struct Pixel {
+    int i;
+    int x;
+    int y;
+    int width;
+
+    /// Whether the neighbour at an earlier offset is in the same level
+    bool has(Offset offset) const {
+        const int nx = x + offset.dx;
+        return nx >= 0 && nx < width && y + offset.dy >= 0;
+    }
+
+    /// The frame index of the neighbour at offset
+    int at(Offset offset) const {
+        return i + offset.dy * width + offset.dx;
+    }
+};
+
 /// Where every level starts in the frame, and how wide it is
 struct Layout {
     int count;
     int first[max_levels];
     int width[max_levels];
-};
 
-/// The column and row of a pixel in its level, and the width of that level
-struct Position {
-    int x;
-    int y;
-    int width;
-};
-
-/// The position of the pixel at frame index i
-Position locate(const Layout& layout, int i) {
-    int first = 0;
-    int width = layout.width[0];
+    /// The pixel at frame index i. Picks the level with selects, since indexing the arrays by a
+    /// run-time level is slower
+    Pixel locate(int i) const {
+        int start = 0;
+        int level_width = width[0];
 
 #pragma unroll
-    for (int level = 1; level < max_levels; ++level) {
-        if (level < layout.count && i >= layout.first[level]) {
-            first = layout.first[level];
-            width = layout.width[level];
+        for (int level = 1; level < max_levels; ++level) {
+            if (level < count && i >= first[level]) {
+                start = first[level];
+                level_width = width[level];
+            }
+        }
+
+        const int offset = i - start;
+        return {i, offset % level_width, offset / level_width, level_width};
+    }
+};
+
+Layout layout_of(std::span<const Level> levels) {
+    if (levels.size() > max_levels) {
+        throw std::invalid_argument("hysteresis: more pyramid levels than max_levels");
+    }
+
+    auto layout = Layout{};
+    layout.count = levels.size();
+    for (int i = 0; i < layout.count; ++i) {
+        layout.first[i] = levels[i].first;
+        layout.width[i] = levels[i].width;
+    }
+    return layout;
+}
+
+using Atomic =
+    sycl::atomic_ref<std::int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device>;
+
+/// The union-find forest of the edge pixels of the whole frame
+struct Forest {
+    Mark* map;
+    std::int32_t* parent;
+
+    bool is_edge(int i) const {
+        return map[i] != Mark::none;
+    }
+
+    /// Whether pixel a ranks before pixel b
+    bool ranks_before(int a, int b) const {
+        const bool a_strong = map[a] == Mark::strong;
+        const bool b_strong = map[b] == Mark::strong;
+        return a_strong != b_strong ? a_strong : a < b;
+    }
+
+    /// The root of the tree of i. Points every node on the way at its grandparent, which keeps the
+    /// trees shallow. Any ancestor is a valid parent, so racing with other work-items is safe.
+    int root(int i) const {
+        while (true) {
+            const int next = parent[i];
+            if (next == i) {
+                return i;
+            }
+
+            const int grandparent = parent[next];
+            parent[i] = grandparent;
+            i = grandparent;
         }
     }
 
-    const int offset = i - first;
-    return {offset % width, offset / width, width};
-}
+    /// Makes the root that ranks first the parent of the other one. Starts over from the new
+    /// roots if the other one got a parent in the meantime.
+    void unite(int a, int b) const {
+        while (true) {
+            a = root(a);
+            b = root(b);
+
+            if (a == b) {
+                return;
+            }
+
+            if (ranks_before(b, a)) {
+                std::swap(a, b);
+            }
+
+            int expected = b;
+            if (Atomic(parent[b]).compare_exchange_strong(expected, a)) {
+                return;
+            }
+        }
+    }
+};
 
 } // namespace
 
@@ -64,101 +157,36 @@ Position locate(const Layout& layout, int i) {
 // Both steps are one launch for all levels.
 void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
     const Label label("hysteresis");
-    if (levels.size() > max_levels) {
-        throw std::invalid_argument("hysteresis: more pyramid levels than max_levels");
-    }
-
-    auto layout = Layout{};
-    layout.count = levels.size();
-    for (int i = 0; i < layout.count; ++i) {
-        layout.first[i] = levels[i].first;
-        layout.width[i] = levels[i].width;
-    }
+    const auto layout = layout_of(levels);
 
     // The map and forest of the whole frame
-    auto map = levels.front().map;
-    auto parent = levels.front().parent;
-    const auto size = (std::size_t)levels.back().first + levels.back().size();
-
-    using Atomic =
-        sycl::atomic_ref<std::int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device>;
-
-    // Whether pixel a ranks before pixel b
-    const auto ranks_before = [=](int a, int b) -> bool {
-        const bool a_strong = map[a] == Mark::strong;
-        const bool b_strong = map[b] == Mark::strong;
-        return a_strong != b_strong ? a_strong : a < b;
-    };
-
-    // The root of the tree of i. Points every node on the way at its grandparent, which keeps the
-    // trees shallow. Any ancestor is a valid parent, so racing with other work-items is safe.
-    const auto find = [=](int i) -> int {
-        while (true) {
-            const int next = parent[i];
-            if (next == i) {
-                return i;
-            }
-
-            const int grandparent = parent[next];
-            parent[i] = grandparent;
-            i = grandparent;
-        }
-    };
-
-    // Makes the root that ranks first the parent of the other one. Starts over from the new
-    // roots if the other one got a parent in the meantime.
-    const auto unite = [=](int a, int b) {
-        while (true) {
-            a = find(a);
-            b = find(b);
-
-            if (a == b) {
-                return;
-            }
-
-            if (ranks_before(b, a)) {
-                std::swap(a, b);
-            }
-
-            int expected = b;
-            if (Atomic(parent[b]).compare_exchange_strong(expected, a)) {
-                return;
-            }
-        }
-    };
+    Mark* map = levels.front().map;
+    const auto forest = Forest{map, levels.front().parent};
+    const auto size = std::size_t(levels.back().first) + levels.back().size();
 
     // Pass 1: Groups weak/strong pixels in unions
+    // Parallel for all pixels of all levels
     queue.parallel_for(sycl::range<1>(size), [=](sycl::id<1> id) {
         const int i = id[0];
-        if (map[i] == Mark::none) {
+        if (!forest.is_edge(i)) {
             return;
         }
 
-        // Left and the three above. The other four neighbours unite with this pixel themselves.
-        const auto position = locate(layout, i);
-        if (position.x > 0 && map[i - 1] != Mark::none) {
-            unite(i, i - 1);
-        }
-
-        if (position.y == 0) {
-            return;
-        }
-        for (int u = -1; u <= 1; ++u) {
-            const int j = i - position.width + u;
-            const bool inside = position.x + u >= 0 && position.x + u < position.width;
-
-            if (inside && map[j] != Mark::none) {
-                unite(i, j);
+        const Pixel pixel = layout.locate(i);
+        for (const Offset offset : earlier_neighbours) {
+            if (pixel.has(offset) && forest.is_edge(pixel.at(offset))) {
+                forest.unite(i, pixel.at(offset));
             }
         }
     });
 
     // Pass 2: changes weak pixels to be strong if their root is strong
+    // Parallel for all pixels of all levels
     queue.parallel_for(sycl::range<1>(size), [=](sycl::id<1> id) {
         const int i = id[0];
 
         if (map[i] == Mark::weak) {
-            map[i] = map[find(i)];
+            map[i] = map[forest.root(i)];
         }
     });
 }
