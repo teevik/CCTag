@@ -147,15 +147,18 @@ struct Forest {
 
 // Runs canny hysteresis on the map of every level: a weak pixel becomes `strong` if it is
 // 8-connected to a strong pixel through weak pixels.
-// Uses union-find algorithm from Bolelli et al. (2024):
-// - Every edge pixel is a node, and `parent` holds the frame index of its parent
-// - A root is its own parent, which suppress has made every edge pixel
-// - A parent ranks before its children: strong before weak, then the lower frame index. So the
-//   root of a tree is strong if any pixel of the tree is
+// Uses the GPU union-find of Oliveira and Lotufo (2010).
 // Passes:
 // 1. Unite every edge pixel with its edge neighbours, so connected pixels end up in one tree
 // 2. Give every weak pixel the mark of its root
 // Both steps are one launch for all levels.
+//
+// Sources:
+// - Oliveira and Lotufo, "A Study on Connected Components Labeling Algorithms Using GPUs"
+// - Bolelli et al., "A State-of-the-Art Review With Code About Connected Components Labeling on
+//   GPUs", https://doi.org/10.1109/tpds.2024.3434357
+// - Jaiganesh and Burtscher, "A High-Performance Connected Components Implementation for GPUs",
+//   https://doi.org/10.1145/3208040.3208041
 void hysteresis(sycl::queue& queue, Levels<Mark>& map, Levels<std::int32_t>& parent) {
     const Label label("hysteresis");
     const auto layout = layout_of(map);
