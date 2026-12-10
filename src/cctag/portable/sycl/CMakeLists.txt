@@ -22,6 +22,8 @@ add_sycl_to_target(TARGET cctag_portable SOURCES ${CCTAG_PORTABLE_SYCL_SOURCES})
 target_sources(CCTag PRIVATE $<TARGET_OBJECTS:cctag_portable>)
 target_compile_definitions(CCTag PRIVATE CCTAG_WITH_SYCL)
 target_link_libraries(CCTag PRIVATE AdaptiveCpp::acpp-rt)
+# AdaptiveCpp is rarely in a system folder, so the installed library keeps the path to its runtime
+set_target_properties(CCTag PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
 
 # Times single stages on their own, from the same objects as the library
 option(CCTAG_BUILD_PORTABLE_BENCH "Build cctag-portable-bench, which times single SYCL stages" OFF)
