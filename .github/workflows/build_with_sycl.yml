@@ -1,0 +1,48 @@
+name: CI SYCL
+
+on:
+  push:
+   paths-ignore:
+     - '**.md'
+     - '**.rst'
+     - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+      - 'docs/**'
+  workflow_dispatch:
+  schedule:
+    - cron: "10 8 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ubuntu-latest (AdaptiveCpp)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    # The CUDA base image and LLVM need more disk than the runner has free
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+
+    # Builds AdaptiveCpp and then CCTag with CCTAG_WITH_SYCL. Only builds, the runner has no GPU.
+    # The layers are cached, so AdaptiveCpp is rebuilt only when Dockerfile_sycl changes it.
+    - name: Build
+      uses: docker/build-push-action@v7
+      with:
+        context: .
+        file: Dockerfile_sycl
+        push: false
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
