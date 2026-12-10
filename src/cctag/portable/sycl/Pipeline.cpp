@@ -111,6 +111,16 @@ void thin(Pipeline& pipeline) {
     }
 }
 
+void descend(Pipeline& pipeline, int distance) {
+    descend(pipeline.queue, *pipeline.frame, distance);
+}
+
+void vote(Pipeline& pipeline, int crowns, float ratio) {
+    for (const auto edges : pipeline.frame->lists) {
+        vote(pipeline.queue, edges, crowns, ratio);
+    }
+}
+
 void search_centers(
     Pipeline& pipeline,
     const CenterSearch* searches,
@@ -169,6 +179,15 @@ void download_map(Pipeline& pipeline, std::uint32_t level, Mark* dst) {
 void download_edges(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst) {
     download(pipeline.queue, pipeline.frame->levels[level].edges_plane(), dst);
     pipeline.queue.wait();
+}
+
+std::size_t edge_count(Pipeline& pipeline, std::uint32_t level) {
+    return pipeline.frame->lists[level].size();
+}
+
+void download_edge_list(Pipeline& pipeline, std::uint32_t level, Edge* dst) {
+    const std::span<Edge> edges = pipeline.frame->lists[level];
+    pipeline.queue.memcpy(dst, edges.data(), edges.size_bytes()).wait();
 }
 
 } // namespace portable

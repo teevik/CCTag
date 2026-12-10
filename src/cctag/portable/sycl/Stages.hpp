@@ -20,6 +20,8 @@
 namespace cctag {
 namespace portable {
 
+struct Frame;
+
 /// A view of image with given width and height in contiguous buffer
 template <typename T>
 struct Plane {
@@ -48,6 +50,14 @@ struct Plane {
     }
 };
 
+/// The pixels of a cell, which descend splits the rows into to list the edges
+constexpr int cell_width = 64;
+
+/// The cells a row of the given width has
+constexpr std::uint32_t cells_per_row(std::uint32_t width) {
+    return (width + cell_width - 1) / cell_width;
+}
+
 /// The images of one pyramid level
 struct Level {
     std::uint32_t width;
@@ -61,6 +71,12 @@ struct Level {
     std::int32_t* parent;
     /// 255 on the thinned edges, else 0
     std::uint8_t* edges;
+    /// The number of each thinned edge in the level's list of edges
+    std::int32_t* numbers;
+    /// The number of the first edge of each row
+    std::int32_t* rows;
+    /// The edges before each cell in its row. A cell is `cell_width` pixels of a row
+    std::int32_t* cells;
     /// The frame index of the first pixel, its index in the map and forest of the whole frame
     std::uint32_t first;
 
@@ -87,6 +103,12 @@ struct Level {
     Plane<std::uint8_t> edges_plane() const {
         return {edges, width, height};
     }
+    Plane<std::int32_t> numbers_plane() const {
+        return {numbers, width, height};
+    }
+    Plane<std::int32_t> cells_plane() const {
+        return {cells, cells_per_row(width), height};
+    }
 };
 
 /// 01: Halves an image by averaging every 2x2 block
@@ -103,6 +125,13 @@ void hysteresis(sycl::queue& queue, std::span<const Level> levels);
 
 /// 05: Thins the edges of a level to lines one pixel wide
 void thin(sycl::queue& queue, const Level& level, std::uint8_t* scratch);
+
+/// 06: Lists the edges of every level into `frame.lists`, and links each to the first edges
+/// against and along its gradient, at most `distance` steps away. Waits for the device
+void descend(sycl::queue& queue, Frame& frame, int distance);
+
+/// 07: Every edge of a level follows its links across the crowns and votes for the edge it ends on
+void vote(sycl::queue& queue, std::span<Edge> edges, int crowns, float ratio);
 
 /// 08: Searches the imaged center of `count` candidates on level 0, in device memory. `costs` has
 /// room for every point of every grid, and `iterations` is the most a candidate takes

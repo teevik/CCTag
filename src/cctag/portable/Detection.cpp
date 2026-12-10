@@ -6,7 +6,6 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 #include <cctag/CCTag.hpp>
-#include <cctag/Canny.hpp>
 #include <cctag/Detection.hpp>
 #include <cctag/Fitting.hpp>
 #include <cctag/Multiresolution.hpp>
@@ -26,6 +25,7 @@
 #include <cstdlib>
 #include <list>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace cctag {
@@ -81,14 +81,49 @@ void project_to_level0(CCTag& marker, const EdgePointCollection& level0) {
     }
 }
 
-/// The host images of one pyramid level
-struct HostLevel {
-    cv::Mat src;
-    cv::Mat dx;
-    cv::Mat dy;
-    /// 255 on the thinned edges, else 0
-    cv::Mat edges;
-};
+/// Adds the edges of a level to its collection, with their links
+void add_edges(EdgePointCollection& edge_collection, const std::vector<Edge>& edges) {
+    for (const Edge& edge : edges) {
+        edge_collection.add_point(edge.x, edge.y, edge.dx, edge.dy);
+    }
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        EdgePoint* p = edge_collection(i);
+        edge_collection.set_before(p, edges[i].before);
+        edge_collection.set_after(p, edges[i].after);
+    }
+}
+
+// TODO: Copied from the end of vote in Vote.cpp, the winners come from the device
+/// Counts the votes of every edge point, and picks the ones with enough of them as seeds
+void count_votes(
+    EdgePointCollection& edge_collection,
+    std::vector<EdgePoint*>& seeds,
+    const std::vector<Edge>& edges,
+    const Parameters& params
+) {
+    std::vector<std::vector<int>> voters(edges.size());
+    seeds.reserve(edges.size() / 2);
+
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        if (edges[i].winner < 0) {
+            continue;
+        }
+        EdgePoint* chosen = edge_collection(edges[i].winner);
+        std::vector<int>& chosen_voters = voters[edges[i].winner];
+        chosen_voters.push_back(i);
+        // Running average of the field line lengths of its voters
+        chosen->_flowLength = (chosen->_flowLength * (chosen_voters.size() - 1) + edges[i].length)
+            / chosen_voters.size();
+
+        if (chosen_voters.size() >= params._minVotesToSelectCandidate) {
+            if (chosen->_isMax == -1) {
+                seeds.push_back(chosen);
+            }
+            chosen->_isMax = chosen_voters.size();
+        }
+    }
+    edge_collection.create_voter_lists(voters);
+}
 
 } // namespace
 
@@ -139,29 +174,39 @@ void detect(
     hysteresis(pipe);
     thin(pipe);
 
-    std::vector<HostLevel> levels;
+    // The device compares the gradients of two edges as they are
+    if (params._angleVoting != 0) {
+        throw std::domain_error(
+            "thrVotingAngle must be equal to 0 or edge points gradients have to be normalized."
+        );
+    }
+    descend(pipe, params._distSearch);
+    vote(pipe, params._nCrowns, params._ratioVoting);
+
+    // The source image and the edges of every level
+    std::vector<cv::Mat> sources;
+    std::vector<std::vector<Edge>> edges(level_count);
     int width = gray_src.cols;
     int height = gray_src.rows;
     for (int i = 0; i < level_count; ++i) {
         const Label label("download");
-        levels.push_back(
-            {cv::Mat(height, width, CV_8UC1),
-             cv::Mat(height, width, CV_16SC1),
-             cv::Mat(height, width, CV_16SC1),
-             cv::Mat(height, width, CV_8UC1)}
-        );
-        HostLevel& level = levels.back();
-        download_source(pipe, i, level.src.data);
-        download_gradient(pipe, i, level.dx.ptr<std::int16_t>(), level.dy.ptr<std::int16_t>());
-        download_edges(pipe, i, level.edges.data);
+        sources.emplace_back(height, width, CV_8UC1);
+        download_source(pipe, i, sources[i].data);
+        edges[i].resize(edge_count(pipe, i));
+        download_edge_list(pipe, i, edges[i].data());
         if (probe) {
+            cv::Mat dx(height, width, CV_16SC1);
+            cv::Mat dy(height, width, CV_16SC1);
             cv::Mat map(height, width, CV_8UC1);
+            cv::Mat thinned(height, width, CV_8UC1);
+            download_gradient(pipe, i, dx.ptr<std::int16_t>(), dy.ptr<std::int16_t>());
             download_map(pipe, i, map.ptr<Mark>());
-            probe->pyramid(i, plane(level.src));
-            probe->gradient(i, plane(level.dx), plane(level.dy));
+            download_edges(pipe, i, thinned.data);
+            probe->pyramid(i, plane(sources[i]));
+            probe->gradient(i, plane(dx), plane(dy));
             probe->stage("suppress", i, plane(suppressed[i]));
             probe->stage("hysteresis", i, plane(map));
-            probe->edges(i, plane(level.edges));
+            probe->edges(i, plane(thinned));
         }
         width /= 2;
         height /= 2;
@@ -173,16 +218,15 @@ void detect(
         edge_collection.reset(new EdgePointCollection(gray_src.cols, gray_src.rows));
     }
 
-    // TODO: Detect edges in SYCL
+    // TODO: Detect markers in SYCL
     CCTag::List found;
     for (int i = level_count - 1; i >= 0; --i) {
-        const Label label("vote and detect");
-        const HostLevel& level = levels[i];
+        const Label label("count votes and detect");
         EdgePointCollection& edge_collection = *edge_collections[i];
 
         std::vector<EdgePoint*> seeds;
-        edgesPointsFromCanny(edge_collection, level.edges, level.dx, level.dy);
-        vote(edge_collection, seeds, level.dx, level.dy, params);
+        add_edges(edge_collection, edges[i]);
+        count_votes(edge_collection, seeds, edges[i], params);
         if (seeds.size() > 1) {
             std::sort(seeds.begin(), seeds.end(), receivedMoreVoteThan);
         }
@@ -191,7 +235,7 @@ void detect(
         cctagDetectionFromEdges(
             level_markers,
             edge_collection,
-            level.src,
+            sources[i],
             seeds,
             frame,
             i,
@@ -216,7 +260,7 @@ void detect(
     // TODO: Identify markers in SYCL
     if (params._doIdentification) {
         const Label label("identify");
-        identify(pipe, found, levels[0].src, *bank, params);
+        identify(pipe, found, sources[0], *bank, params);
     }
 
     // TODO: In SYCL

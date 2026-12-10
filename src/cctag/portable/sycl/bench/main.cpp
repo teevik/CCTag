@@ -42,6 +42,8 @@ enum class Stage {
     suppress,
     hysteresis,
     thin,
+    descend,
+    vote,
     center
 };
 
@@ -51,6 +53,8 @@ const std::map<std::string, Stage> stage_names = {
     {"suppress", Stage::suppress},
     {"hysteresis", Stage::hysteresis},
     {"thin", Stage::thin},
+    {"descend", Stage::descend},
+    {"vote", Stage::vote},
     {"center", Stage::center},
 };
 
@@ -58,6 +62,10 @@ constexpr float canny_low = 0.01f * 256;
 constexpr float canny_high = 0.04f * 256;
 constexpr std::uint32_t level_count = 4;
 constexpr std::size_t warmup = 3;
+/// The detector's defaults for distSearch, nCrowns and ratioVoting
+constexpr int descend_distance = 30;
+constexpr int crowns = 3;
+constexpr float vote_ratio = 4;
 
 /// The radius of the circles center searches, about the size of the markers of problem 01
 constexpr float circle_radius = 60;
@@ -149,6 +157,7 @@ int main(int argc, char** argv) {
     cctag::portable::Frame frame(queue, image.cols, image.rows, level_count);
     const auto& levels = frame.levels;
     float* intermediate = frame.scratch.data();
+    const bool after_thin = stage == Stage::descend || stage == Stage::vote;
 
     // The stages before the timed one, as run() does
     queue.memcpy(levels[0].source, image.data, std::size_t(image.cols) * image.rows);
@@ -156,16 +165,27 @@ int main(int argc, char** argv) {
         cctag::portable::downsample(queue, levels[i - 1], levels[i]);
     }
 
-    if (stage == Stage::suppress || stage == Stage::hysteresis || stage == Stage::thin) {
+    if (stage == Stage::suppress
+        || stage == Stage::hysteresis
+        || stage == Stage::thin
+        || after_thin) {
         for (const auto& level : levels) {
             cctag::portable::gradient(queue, level, intermediate);
         }
     }
-    if (stage == Stage::thin) {
+    if (stage == Stage::thin || after_thin) {
         for (const auto& level : levels) {
             cctag::portable::suppress(queue, level, canny_low, canny_high);
         }
         cctag::portable::hysteresis(queue, levels);
+    }
+    if (after_thin) {
+        for (const auto& level : levels) {
+            cctag::portable::thin(queue, level, reinterpret_cast<std::uint8_t*>(intermediate));
+        }
+    }
+    if (stage == Stage::vote) {
+        cctag::portable::descend(queue, frame, descend_distance);
     }
 
     // The candidates of center, circles every 2.5 radii
@@ -219,6 +239,14 @@ int main(int argc, char** argv) {
                         level,
                         reinterpret_cast<std::uint8_t*>(intermediate)
                     );
+                }
+                break;
+            case Stage::descend:
+                cctag::portable::descend(queue, frame, descend_distance);
+                break;
+            case Stage::vote:
+                for (const auto edges : frame.lists) {
+                    cctag::portable::vote(queue, edges, crowns, vote_ratio);
                 }
                 break;
             case Stage::center:

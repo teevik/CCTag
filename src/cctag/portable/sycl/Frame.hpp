@@ -85,6 +85,15 @@ struct Frame {
     DeviceArray<Mark> maps;
     DeviceArray<std::int32_t> parents;
     DeviceArray<std::uint8_t> edges;
+    DeviceArray<std::int32_t> numbers;
+    /// A number per row of every level
+    DeviceArray<std::int32_t> rows;
+    /// A number per cell of every level
+    DeviceArray<std::int32_t> cells;
+    /// The edges of every level, one level after another. Descend makes room for them
+    DeviceArray<Edge> edge_list;
+    /// The edges of each level, views into `edge_list`
+    std::vector<std::span<Edge>> lists;
     /// Temporary image the size of level 0, can be reused between passes
     DeviceArray<float> scratch;
     /// Views into the buffers, level 0 first
@@ -97,8 +106,15 @@ struct Frame {
         maps(queue, frame_size(width, height, count)),
         parents(queue, frame_size(width, height, count)),
         edges(queue, frame_size(width, height, count)),
+        numbers(queue, frame_size(width, height, count)),
+        rows(queue, frame_rows(height, count)),
+        cells(queue, frame_cells(width, height, count)),
+        edge_list(queue),
+        lists(count),
         scratch(queue, std::size_t(width) * height) {
         std::uint32_t first = 0;
+        std::uint32_t first_row = 0;
+        std::uint32_t first_cell = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
             levels.push_back(
                 Level{
@@ -110,11 +126,16 @@ struct Frame {
                     .map = maps.data() + first,
                     .parent = parents.data() + first,
                     .edges = edges.data() + first,
+                    .numbers = numbers.data() + first,
+                    .rows = rows.data() + first_row,
+                    .cells = cells.data() + first_cell,
                     .first = first
                 }
             );
 
             first += width * height;
+            first_row += height;
+            first_cell += cells_per_row(width) * height;
             width /= 2;
             height /= 2;
         }
@@ -135,6 +156,24 @@ struct Frame {
             size += std::size_t(width >> i) * (height >> i);
         }
         return size;
+    }
+
+    /// The rows of every level together
+    static std::size_t frame_rows(std::uint32_t height, std::uint32_t count) {
+        std::size_t rows = 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            rows += height >> i;
+        }
+        return rows;
+    }
+
+    /// The cells of every level together
+    static std::size_t frame_cells(std::uint32_t width, std::uint32_t height, std::uint32_t count) {
+        std::size_t cells = 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            cells += std::size_t(cells_per_row(width >> i)) * (height >> i);
+        }
+        return cells;
     }
 };
 
