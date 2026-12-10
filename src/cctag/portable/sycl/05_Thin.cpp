@@ -85,19 +85,18 @@ std::uint8_t thinned(const Plane<const T> in, const T edge, const Table& table, 
     return table.keep[neighbours] ? 255 : 0;
 }
 
-} // namespace
-
-// Thins the strong pixels of `level.map` to lines one pixel wide, storing them in `level.edges`
+// Thins the strong pixels of `map` to lines one pixel wide, storing them in `edges`
 // Steps:
-// 1. Thin `level.map` into `scratch` with the first table
-// 2. Thin `scratch` into `level.edges` with the second table
-void thin(sycl::queue& queue, const Level& level, std::uint8_t* scratch) {
+// 1. Thin `map` into `temp` with the first table
+// 2. Thin `temp` into `edges` with the second table
+void thin_level(
+    sycl::queue& queue,
+    const Plane<const Mark> map,
+    const Plane<std::uint8_t> temp,
+    const Plane<std::uint8_t> edges
+) {
     const Label label("thin");
-    const sycl::range<2> pixels(level.height, level.width);
-
-    const Plane<const Mark> map = level.map_plane();
-    const Plane<std::uint8_t> temp{scratch, level.width, level.height};
-    const Plane<std::uint8_t> edges = level.edges_plane();
+    const sycl::range<2> pixels(map.height, map.width);
 
     // Parallel for all pixels
     queue.parallel_for(pixels, [=](sycl::id<2> id) {
@@ -113,6 +112,15 @@ void thin(sycl::queue& queue, const Level& level, std::uint8_t* scratch) {
         edges[y, x] =
             thinned(Plane<const std::uint8_t>(temp), std::uint8_t(255), second_table, y, x);
     });
+}
+
+} // namespace
+
+void Thin::run(sycl::queue& queue, const Levels<Mark>& map) {
+    for (std::size_t i = 0; i < map.count(); ++i) {
+        const Plane<std::uint8_t> temp{scratch.data(), map[i].width, map[i].height};
+        thin_level(queue, map[i], temp, edges[i]);
+    }
 }
 
 } // namespace portable

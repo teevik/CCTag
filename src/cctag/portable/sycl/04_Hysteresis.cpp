@@ -71,16 +71,16 @@ struct Layout {
     }
 };
 
-Layout layout_of(std::span<const Level> levels) {
-    if (levels.size() > max_levels) {
+Layout layout_of(const Levels<Mark>& map) {
+    if (map.count() > max_levels) {
         throw std::invalid_argument("hysteresis: more pyramid levels than max_levels");
     }
 
     auto layout = Layout{};
-    layout.count = levels.size();
+    layout.count = map.count();
     for (int i = 0; i < layout.count; ++i) {
-        layout.first[i] = levels[i].first;
-        layout.width[i] = levels[i].width;
+        layout.first[i] = map.first(i);
+        layout.width[i] = map[i].width;
     }
     return layout;
 }
@@ -155,14 +155,13 @@ struct Forest {
 // 1. Unite every edge pixel with its edge neighbours, so connected pixels end up in one tree
 // 2. Give every weak pixel the mark of its root
 // Both steps are one launch for all levels.
-void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
+void hysteresis(sycl::queue& queue, Levels<Mark>& map, Levels<std::int32_t>& parent) {
     const Label label("hysteresis");
-    const auto layout = layout_of(levels);
+    const auto layout = layout_of(map);
 
     // The map and forest of the whole frame
-    Mark* map = levels.front().map;
-    const auto forest = Forest{map, levels.front().parent};
-    const auto size = std::size_t(levels.back().first) + levels.back().size();
+    const auto forest = Forest{map.data(), parent.data()};
+    const auto size = map.size();
 
     // Pass 1: Groups weak/strong pixels in unions
     // Parallel for all pixels of all levels
@@ -185,8 +184,8 @@ void hysteresis(sycl::queue& queue, std::span<const Level> levels) {
     queue.parallel_for(sycl::range<1>(size), [=](sycl::id<1> id) {
         const int i = id[0];
 
-        if (map[i] == Mark::weak) {
-            map[i] = map[forest.root(i)];
+        if (forest.map[i] == Mark::weak) {
+            forest.map[i] = forest.map[forest.root(i)];
         }
     });
 }

@@ -103,14 +103,17 @@ void filter_rows(
 
 } // namespace
 
-void gradient(sycl::queue& queue, const Level& level, float* scratch) {
-    const Label label("gradient");
-    const auto intermediate = Plane<float>{scratch, level.width, level.height};
+void Gradient::run(sycl::queue& queue, const Levels<std::uint8_t>& sources) {
+    for (std::size_t i = 0; i < sources.count(); ++i) {
+        const Label label("gradient");
+        const Plane<std::uint8_t> source = sources[i];
+        const auto intermediate = Plane<float>{scratch.data(), source.width, source.height};
 
-    filter_columns(queue, level.source_plane(), gauss, intermediate);
-    filter_rows(queue, intermediate, derivative, level.dx_plane());
-    filter_columns(queue, level.source_plane(), derivative, intermediate);
-    filter_rows(queue, intermediate, gauss, level.dy_plane());
+        filter_columns(queue, source, gauss, intermediate);
+        filter_rows(queue, intermediate, derivative, dx[i]);
+        filter_columns(queue, source, derivative, intermediate);
+        filter_rows(queue, intermediate, gauss, dy[i]);
+    }
 }
 
 } // namespace portable

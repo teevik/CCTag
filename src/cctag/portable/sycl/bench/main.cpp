@@ -7,7 +7,6 @@
  */
 // Times one stage of the portable pipeline in isolation
 #include <cctag/portable/CenterSearch.hpp>
-#include <cctag/portable/sycl/Frame.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 #include <CLI/CLI.hpp>
@@ -30,9 +29,7 @@
 namespace {
 
 using cctag::portable::CenterSearch;
-using cctag::portable::DeviceArray;
 using cctag::portable::Grid;
-using cctag::portable::Level;
 using cctag::portable::Point;
 using Json = nlohmann::ordered_json;
 
@@ -154,38 +151,34 @@ int main(int argc, char** argv) {
         });
     };
 
-    cctag::portable::Frame frame(queue, image.cols, image.rows, level_count);
-    const auto& levels = frame.levels;
-    float* intermediate = frame.scratch.data();
+    const auto shapes = cctag::portable::pyramid_shapes(image.cols, image.rows, level_count);
+    cctag::portable::Pyramid pyramid(queue, shapes);
+    cctag::portable::Gradient gradient(queue, shapes);
+    cctag::portable::Suppress suppress(queue, shapes);
+    cctag::portable::Thin thin(queue, shapes);
+    cctag::portable::Descend descend(queue, shapes);
+    cctag::portable::Center center(queue);
     const bool after_thin = stage == Stage::descend || stage == Stage::vote;
 
     // The stages before the timed one, as run() does
-    queue.memcpy(levels[0].source, image.data, std::size_t(image.cols) * image.rows);
-    for (std::size_t i = 1; i < levels.size(); ++i) {
-        cctag::portable::downsample(queue, levels[i - 1], levels[i]);
-    }
+    pyramid.upload(queue, image.data);
+    pyramid.run(queue);
 
     if (stage == Stage::suppress
         || stage == Stage::hysteresis
         || stage == Stage::thin
         || after_thin) {
-        for (const auto& level : levels) {
-            cctag::portable::gradient(queue, level, intermediate);
-        }
+        gradient.run(queue, pyramid.sources);
     }
     if (stage == Stage::thin || after_thin) {
-        for (const auto& level : levels) {
-            cctag::portable::suppress(queue, level, canny_low, canny_high);
-        }
-        cctag::portable::hysteresis(queue, levels);
+        suppress.run(queue, gradient.dx, gradient.dy, canny_low, canny_high);
+        cctag::portable::hysteresis(queue, suppress.map, suppress.parent);
     }
     if (after_thin) {
-        for (const auto& level : levels) {
-            cctag::portable::thin(queue, level, reinterpret_cast<std::uint8_t*>(intermediate));
-        }
+        thin.run(queue, suppress.map);
     }
     if (stage == Stage::vote) {
-        cctag::portable::descend(queue, frame, descend_distance);
+        descend.run(queue, thin.edges, gradient.dx, gradient.dy, descend_distance);
     }
 
     // The candidates of center, circles every 2.5 radii
@@ -205,63 +198,39 @@ int main(int argc, char** argv) {
     for (const Grid& grid : grids) {
         iterations = std::max(iterations, grid.remaining);
     }
-    DeviceArray<CenterSearch> device_searches(queue);
-    DeviceArray<Grid> device_grids(queue, grids.size());
-    DeviceArray<float> device_costs(queue, searches.size() * side * side);
-    device_searches.upload(searches);
+    center.searches.upload(searches);
 
     // The timed stage on every level, as run() does
     const auto call = [&] {
         switch (stage) {
             case Stage::pyramid:
-                for (std::size_t i = 1; i < levels.size(); ++i) {
-                    cctag::portable::downsample(queue, levels[i - 1], levels[i]);
-                }
+                pyramid.run(queue);
                 break;
             case Stage::gradient:
-                for (const auto& level : levels) {
-                    cctag::portable::gradient(queue, level, intermediate);
-                }
+                gradient.run(queue, pyramid.sources);
                 break;
             case Stage::suppress:
             case Stage::hysteresis:
-                for (const auto& level : levels) {
-                    cctag::portable::suppress(queue, level, canny_low, canny_high);
-                }
+                suppress.run(queue, gradient.dx, gradient.dy, canny_low, canny_high);
                 if (stage == Stage::hysteresis) {
-                    cctag::portable::hysteresis(queue, levels);
+                    cctag::portable::hysteresis(queue, suppress.map, suppress.parent);
                 }
                 break;
             case Stage::thin:
-                for (const auto& level : levels) {
-                    cctag::portable::thin(
-                        queue,
-                        level,
-                        reinterpret_cast<std::uint8_t*>(intermediate)
-                    );
-                }
+                thin.run(queue, suppress.map);
                 break;
             case Stage::descend:
-                cctag::portable::descend(queue, frame, descend_distance);
+                descend.run(queue, thin.edges, gradient.dx, gradient.dy, descend_distance);
                 break;
             case Stage::vote:
-                for (const auto edges : frame.lists) {
+                for (const auto edges : descend.lists) {
                     cctag::portable::vote(queue, edges, crowns, vote_ratio);
                 }
                 break;
             case Stage::center:
                 // Every call starts from the first grids, as a frame does
-                device_grids.upload(grids);
-                cctag::portable::search_centers(
-                    queue,
-                    levels[0],
-                    device_searches.data(),
-                    device_grids.data(),
-                    device_costs.data(),
-                    search_count,
-                    side,
-                    iterations
-                );
+                center.grids.upload(grids);
+                center.run(queue, pyramid.sources[0], search_count, side, iterations);
                 break;
         }
     };

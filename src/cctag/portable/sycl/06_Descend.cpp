@@ -6,7 +6,6 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 #include <cctag/portable/Label.hpp>
-#include <cctag/portable/sycl/Frame.hpp>
 #include <cctag/portable/sycl/Stages.hpp>
 
 #include <vector>
@@ -15,6 +14,30 @@ namespace cctag {
 namespace portable {
 
 namespace {
+
+/// The pixels of a cell, which descend splits the rows into to list the edges
+constexpr int cell_width = 64;
+
+/// The cells a row of the given width has
+constexpr std::uint32_t cells_per_row(std::uint32_t width) {
+    return (width + cell_width - 1) / cell_width;
+}
+
+/// The shapes of the images with a pixel per row, and with a pixel per cell
+std::vector<Shape> row_shapes(std::span<const Shape> shapes) {
+    std::vector<Shape> rows;
+    for (const Shape shape : shapes) {
+        rows.push_back({1, shape.height});
+    }
+    return rows;
+}
+std::vector<Shape> cell_shapes(std::span<const Shape> shapes) {
+    std::vector<Shape> cells;
+    for (const Shape shape : shapes) {
+        cells.push_back({cells_per_row(shape.width), shape.height});
+    }
+    return cells;
+}
 
 /// -1, 0 or 1 by the sign of v
 int sign(float v) {
@@ -32,16 +55,17 @@ void for_edges_of_cell(const Plane<const std::uint8_t> edges, int y, int c, F f)
     }
 }
 
-// Counts the edges of `level.edges` before every cell in its row into `level.cells`, and those in
-// every row into `level.rows`
+// Counts the edges of `edges` before every cell in its row into `cells`, and those in every row
+// into `rows`
 // Steps:
 // 1. Count the edges in every cell
 // 2. In every row, turn the counts of its cells into the edges before each
-void count_edges(sycl::queue& queue, const Level& level) {
-    const Plane<const std::uint8_t> edges = level.edges_plane();
-    const Plane<std::int32_t> cells = level.cells_plane();
-    std::int32_t* rows = level.rows;
-
+void count_edges(
+    sycl::queue& queue,
+    const Plane<const std::uint8_t> edges,
+    const Plane<std::int32_t> cells,
+    const Plane<std::int32_t> rows
+) {
     // Parallel for all cells
     queue.parallel_for(sycl::range<2>(cells.height, cells.width), [=](sycl::id<2> id) {
         const int y = id[0];
@@ -64,17 +88,20 @@ void count_edges(sycl::queue& queue, const Level& level) {
     });
 }
 
-// Numbers the edges of `level.edges` in scan order, storing the number of each in `level.numbers`
-// and the edges in `list`
+// Numbers the edges of `edges` in scan order, storing the number of each in `numbers` and the
+// edges in `list`
 // Conditions:
-// - `level.rows` holds the number of the first edge of every row
-void number_edges(sycl::queue& queue, const Level& level, std::span<Edge> list) {
-    const Plane<const std::uint8_t> edges = level.edges_plane();
-    const Plane<const std::int16_t> dx = level.dx_plane();
-    const Plane<const std::int16_t> dy = level.dy_plane();
-    const Plane<const std::int32_t> cells = level.cells_plane();
-    const Plane<std::int32_t> numbers = level.numbers_plane();
-    const std::int32_t* rows = level.rows;
+// - `rows` holds the number of the first edge of every row
+void number_edges(
+    sycl::queue& queue,
+    const Plane<const std::uint8_t> edges,
+    const Plane<const std::int16_t> dx,
+    const Plane<const std::int16_t> dy,
+    const Plane<const std::int32_t> cells,
+    const Plane<const std::int32_t> rows,
+    const Plane<std::int32_t> numbers,
+    std::span<Edge> list
+) {
     Edge* out = list.data();
 
     // Parallel for all cells
@@ -179,7 +206,8 @@ int first_edge(
 // Links every edge of `list` to the first edges against and along its gradient
 void link_edges(
     sycl::queue& queue,
-    const Level& level,
+    const Plane<const std::uint8_t> edges,
+    const Plane<const std::int32_t> numbers,
     std::span<Edge> list,
     sycl::range<2> bounds,
     int distance
@@ -188,8 +216,6 @@ void link_edges(
         return;
     }
 
-    const Plane<const std::uint8_t> edges = level.edges_plane();
-    const Plane<const std::int32_t> numbers = level.numbers_plane();
     Edge* out = list.data();
 
     // Parallel for all edges
@@ -202,7 +228,13 @@ void link_edges(
 
 } // namespace
 
-// Lists the edges of every level into `frame.lists`, and links each to the first edges against and
+Descend::Descend(sycl::queue& queue, std::span<const Shape> shapes) :
+    numbers(queue, shapes),
+    rows(queue, row_shapes(shapes)),
+    cells(queue, cell_shapes(shapes)),
+    edge_list(queue) {}
+
+// Lists the edges of every level into `lists`, and links each to the first edges against and
 // along its gradient, at most `distance` steps away
 // Steps:
 // 1. Count the edges in every row
@@ -210,53 +242,57 @@ void link_edges(
 //    know how many edges there are anyway, to make room for them and to launch over them
 // 3. Number the edges in scan order, as edgesPointsFromCanny in Canny.cpp does, and list them
 // 4. Link the edges
-void descend(sycl::queue& queue, Frame& frame, int distance) {
+void Descend::run(
+    sycl::queue& queue,
+    const Levels<std::uint8_t>& edges,
+    const Levels<std::int16_t>& dx,
+    const Levels<std::int16_t>& dy,
+    int distance
+) {
     const Label label("descend");
-    const auto& levels = frame.levels;
+    const std::size_t level_count = edges.count();
 
     // 1.
-    std::size_t row_count = 0;
-    for (const auto& level : levels) {
-        count_edges(queue, level);
-        row_count += level.height;
+    for (std::size_t i = 0; i < level_count; ++i) {
+        count_edges(queue, edges[i], cells[i], rows[i]);
     }
 
     // 2.
-    std::vector<std::int32_t> rows(row_count);
-    frame.rows.download(rows);
+    std::vector<std::int32_t> firsts(rows.size());
+    queue.memcpy(firsts.data(), rows.data(), firsts.size() * sizeof(std::int32_t)).wait();
 
     std::vector<std::size_t> counts;
-    auto row = rows.begin();
-    for (const auto& level : levels) {
+    auto row = firsts.begin();
+    for (std::size_t i = 0; i < level_count; ++i) {
         std::int32_t number = 0;
-        for (std::uint32_t y = 0; y < level.height; ++y, ++row) {
+        for (std::uint32_t y = 0; y < edges[i].height; ++y, ++row) {
             const std::int32_t count = *row;
             *row = number;
             number += count;
         }
         counts.push_back(number);
     }
-    // Waits, since the copy reads `rows`
-    frame.rows.upload(rows);
-    queue.wait();
+    // Waits, since the copy reads `firsts`
+    queue.memcpy(rows.data(), firsts.data(), firsts.size() * sizeof(std::int32_t)).wait();
 
     std::size_t edge_count = 0;
     for (const std::size_t count : counts) {
         edge_count += count;
     }
-    frame.edge_list.reserve(edge_count);
+    edge_list.reserve(edge_count);
 
-    Edge* list = frame.edge_list.data();
-    for (std::size_t i = 0; i < levels.size(); ++i) {
-        frame.lists[i] = {list, counts[i]};
-        list += counts[i];
+    lists.clear();
+    Edge* list = edge_list.data();
+    for (const std::size_t count : counts) {
+        lists.emplace_back(list, count);
+        list += count;
     }
 
     // 3. and 4.
-    const sycl::range<2> bounds(levels[0].height, levels[0].width);
-    for (std::size_t i = 0; i < levels.size(); ++i) {
-        number_edges(queue, levels[i], frame.lists[i]);
-        link_edges(queue, levels[i], frame.lists[i], bounds, distance);
+    const sycl::range<2> bounds(edges[0].height, edges[0].width);
+    for (std::size_t i = 0; i < level_count; ++i) {
+        number_edges(queue, edges[i], dx[i], dy[i], cells[i], rows[i], numbers[i], lists[i]);
+        link_edges(queue, edges[i], numbers[i], lists[i], bounds, distance);
     }
 }
 

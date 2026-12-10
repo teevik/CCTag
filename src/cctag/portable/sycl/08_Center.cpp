@@ -12,7 +12,9 @@
 namespace cctag {
 namespace portable {
 
-// Searches the imaged center of every candidate on level 0
+namespace {
+
+// Searches the imaged center of every candidate
 // - The grid of every candidate lives in `grids` between the launches
 // - `iterations` is the most any candidate takes. One that takes fewer, or has no readable grid,
 //   sits the rest out
@@ -21,9 +23,9 @@ namespace portable {
 // Steps, per iteration:
 // - Takes the cost of every point of every grid into `costs`
 // - Narrows every grid around its point of lowest cost
-void search_centers(
+void search(
     sycl::queue& queue,
-    const Level& level,
+    const Image image,
     const CenterSearch* searches,
     Grid* grids,
     float* costs,
@@ -32,7 +34,6 @@ void search_centers(
     int iterations
 ) {
     const Label label("center");
-    const Image image = {level.source, int(level.width), int(level.height), int(level.width)};
     const int points = side * side;
 
     for (int iteration = 0; iteration < iterations; ++iteration) {
@@ -59,6 +60,20 @@ void search_centers(
             }
         });
     }
+}
+
+} // namespace
+
+void Center::run(
+    sycl::queue& queue,
+    const Plane<const std::uint8_t> source,
+    int count,
+    int side,
+    int iterations
+) {
+    const Image image = {source.data, int(source.width), int(source.height), int(source.width)};
+    costs.reserve(std::size_t(count) * side * side);
+    search(queue, image, searches.data(), grids.data(), costs.data(), count, side, iterations);
 }
 
 } // namespace portable

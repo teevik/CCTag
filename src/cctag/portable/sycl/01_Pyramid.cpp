@@ -11,11 +11,15 @@
 namespace cctag {
 namespace portable {
 
+namespace {
+
 // Downsamples by averaging every 2x2 block
-void downsample(sycl::queue& queue, const Level& source_level, const Level& destination_level) {
+void downsample(
+    sycl::queue& queue,
+    const Plane<const std::uint8_t> src,
+    const Plane<std::uint8_t> dest
+) {
     const Label label("pyramid");
-    const auto src = source_level.source_plane();
-    const auto dest = destination_level.source_plane();
 
     queue.parallel_for(sycl::range<2>(dest.height, dest.width), [=](sycl::id<2> id) {
         const int y = id[0];
@@ -32,6 +36,18 @@ void downsample(sycl::queue& queue, const Level& source_level, const Level& dest
         // Divide, round to nearest and store
         dest[y, x] = static_cast<std::uint8_t>((sum + 2) / 4);
     });
+}
+
+} // namespace
+
+void Pyramid::upload(sycl::queue& queue, const std::uint8_t* image) {
+    queue.memcpy(sources[0].data, image, sources[0].size());
+}
+
+void Pyramid::run(sycl::queue& queue) {
+    for (std::size_t i = 1; i < sources.count(); ++i) {
+        downsample(queue, sources[i - 1], sources[i]);
+    }
 }
 
 } // namespace portable

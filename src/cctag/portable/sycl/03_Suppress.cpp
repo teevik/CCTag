@@ -23,9 +23,7 @@ struct Direction {
     bool diagonal;
 };
 
-} // namespace
-
-// Runs canny edge suppression based on `level.dx` and `level.dy`, storing the result in `level.map`
+// Runs canny edge suppression of a level based on `dx` and `dy`, storing the result in `map`
 // Conditions:
 // - `none` if:
 //   - `magnitude <= low`
@@ -33,18 +31,21 @@ struct Direction {
 //   - Isn't a local maximum
 // - `weak` if local maximum and `low < magnitude <= high`
 // - `strong` if local maximum and `magnitude > high`
-// Weak and strong pixels also become their own root in `level.parent`, which saves hysteresis a
-// launch
-void suppress(sycl::queue& queue, const Level& level, float low, float high) {
+// Weak and strong pixels also become their own root in `parent`, which saves hysteresis a launch.
+// `first` is the frame index of the first pixel of the level
+void suppress_level(
+    sycl::queue& queue,
+    const Plane<const std::int16_t> dx,
+    const Plane<const std::int16_t> dy,
+    const Plane<Mark> map,
+    const Plane<std::int32_t> parent,
+    const int first,
+    const float low,
+    const float high
+) {
     const Label label("suppress");
-    const int width = level.width;
-    const int height = level.height;
-
-    const auto dx = level.dx_plane();
-    const auto dy = level.dy_plane();
-    const auto map = level.map_plane();
-    const auto parent = level.parent_plane();
-    const int first = level.first;
+    const int width = map.width;
+    const int height = map.height;
 
     const auto magnitude_at = [=](int i) -> int {
         const int gx = dx[i];
@@ -99,6 +100,20 @@ void suppress(sycl::queue& queue, const Level& level, float low, float high) {
         map[i] = magnitude > high ? Mark::strong : Mark::weak;
         parent[i] = first + i;
     });
+}
+
+} // namespace
+
+void Suppress::run(
+    sycl::queue& queue,
+    const Levels<std::int16_t>& dx,
+    const Levels<std::int16_t>& dy,
+    float low,
+    float high
+) {
+    for (std::size_t i = 0; i < dx.count(); ++i) {
+        suppress_level(queue, dx[i], dy[i], map[i], parent[i], parent.first(i), low, high);
+    }
 }
 
 } // namespace portable
