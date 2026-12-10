@@ -92,9 +92,11 @@ Required tools:
 * Git
 * C/C++ compiler supporting the C++14 standard (gcc >= 5, clang >= 3.4, msvc >= 2017)
 
-Optional tool:
+Optional tools:
 
 * CUDA >= 9.0
+
+* AdaptiveCpp >= 25.10, for the SYCL implementation (see :ref:`Building and running with SYCL`)
 
 
 .. note::
@@ -217,6 +219,8 @@ CMake options
 CMake configuration can be controlled by changing the values of the following variables (here with their default value)
 
 * :code:`CCTAG_WITH_CUDA:BOOL=ON` to enable/disable the Cuda implementation
+
+* :code:`CCTAG_WITH_SYCL:BOOL=OFF` to enable/disable the SYCL implementation, which needs :code:`CCTAG_WITH_CUDA` off (see :ref:`Building CCTag with SYCL`)
 
 * :code:`BUILD_SHARED_LIBS:BOOL=ON` to enable/disable the building shared libraries
 

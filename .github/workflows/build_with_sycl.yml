@@ -1,0 +1,32 @@
+name: CI SYCL
+
+on:
+  push:
+   paths-ignore:
+     - '**.md'
+     - '**.rst'
+     - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+      - 'docs/**'
+  workflow_dispatch:
+  schedule:
+    - cron: "10 8 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ubuntu-latest (AdaptiveCpp)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    # Builds AdaptiveCpp and then CCTag with CCTAG_WITH_SYCL. Only builds, the runner has no GPU.
+    - name: Build
+      run: docker build --file Dockerfile_sycl .

@@ -57,6 +57,7 @@ set( CCTag_HEADERS
         ./cctag/Level.hpp
         ./cctag/Multiresolution.hpp
         ./cctag/Params.hpp
+        ./cctag/Probe.hpp
         ./cctag/Statistic.hpp
         ./cctag/SubPixEdgeOptimizer.hpp
         ./cctag/Types.hpp
@@ -264,6 +265,10 @@ else()
 endif()
 set_target_properties(CCTag PROPERTIES VERSION ${PROJECT_VERSION})
 set_target_properties(CCTag PROPERTIES DEBUG_POSTFIX "d")
+
+if(CCTAG_WITH_SYCL)
+  add_subdirectory(cctag/portable)
+endif()
 
 
 # EXPORTING THE LIBRARY

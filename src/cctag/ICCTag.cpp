@@ -9,6 +9,9 @@
 #include <cctag/CCTag.hpp>
 #include <cctag/Detection.hpp>
 #include <cctag/utils/LogTime.hpp>
+#ifdef CCTAG_WITH_SYCL
+#include <cctag/portable/Detection.hpp>
+#endif
 
 #include <boost/filesystem.hpp>
 #include <boost/archive/xml_iarchive.hpp>
@@ -75,17 +78,21 @@ void cctagDetection(
       const cv::Mat & graySrc,
       const cctag::Parameters & params,
       logtime::Mgmt* durations,
-      const CCTagMarkersBank * pBank)
+      const CCTagMarkersBank * pBank,
+      Probe* probe)
 {
+#ifdef CCTAG_WITH_SYCL
+  return portable::detect(markers, pipeId, frame, graySrc, params, pBank, probe);
+#endif
   boost::ptr_list<cctag::CCTag> cctags;
   
   if ( pBank == nullptr)
   {
     CCTagMarkersBank bank(params._nCrowns);
-    cctag::cctagDetection(cctags, pipeId, frame, graySrc, params, bank, false, durations);
+    cctag::cctagDetection(cctags, pipeId, frame, graySrc, params, bank, false, durations, probe);
   }else
   {
-    cctag::cctagDetection(cctags, pipeId, frame, graySrc, params, *pBank, false, durations);
+    cctag::cctagDetection(cctags, pipeId, frame, graySrc, params, *pBank, false, durations, probe);
   }
   
   markers.clear();
