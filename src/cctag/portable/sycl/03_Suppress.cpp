@@ -32,14 +32,14 @@ struct Direction {
 // - `weak` if local maximum and `low < magnitude <= high`
 // - `strong` if local maximum and `magnitude > high`
 // Weak and strong pixels also become their own root in `parent`, which saves hysteresis a launch.
-// `first` is the frame index of the first pixel of the level
+// `first_index` is the frame index of the first pixel of the level
 void suppress_level(
     sycl::queue& queue,
     const Plane<const std::int16_t> dx,
     const Plane<const std::int16_t> dy,
     const Plane<Mark> map,
     const Plane<std::int32_t> parent,
-    const int first,
+    const int first_index,
     const float low,
     const float high
 ) {
@@ -74,13 +74,13 @@ void suppress_level(
 
     // Whether the pixel at index i is a local maximum along its gradient. A tie with the pixel
     // before suppresses it. A tie with the pixel after keeps it.
-    const auto is_maximum = [=](int i, int m) -> bool {
+    const auto is_maximum = [=](int i, int magnitude) -> bool {
         const Direction direction = direction_at(i);
         const int magnitude_before = magnitude_at(i - direction.step);
         const int magnitude_after = magnitude_at(i + direction.step);
 
-        return m > magnitude_before
-            && (direction.diagonal ? m > magnitude_after : m >= magnitude_after);
+        return magnitude > magnitude_before
+            && (direction.diagonal ? magnitude > magnitude_after : magnitude >= magnitude_after);
     };
 
     // Parallel for all pixels
@@ -98,7 +98,7 @@ void suppress_level(
         }
 
         map[i] = magnitude > high ? Mark::strong : Mark::weak;
-        parent[i] = first + i;
+        parent[i] = first_index + i;
     });
 }
 
@@ -111,8 +111,17 @@ void Suppress::run(
     float low,
     float high
 ) {
-    for (std::size_t i = 0; i < dx.count(); ++i) {
-        suppress_level(queue, dx[i], dy[i], map[i], parent[i], parent.first(i), low, high);
+    for (std::size_t level = 0; level < dx.count(); ++level) {
+        suppress_level(
+            queue,
+            dx[level],
+            dy[level],
+            map[level],
+            parent[level],
+            parent.first_index(level),
+            low,
+            high
+        );
     }
 }
 

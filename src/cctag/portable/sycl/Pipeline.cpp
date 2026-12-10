@@ -64,15 +64,16 @@ void download(sycl::queue& queue, Plane<T> plane, T* host) {
 } // namespace
 
 Pipeline& pipeline(int pipe_id) {
-    // Leaked since static destructor would run after main, where SYCL backend is already shut down
+    // Leaked on purpose: a static destructor would run after main, when the SYCL backend is already
+    // shut down
     static std::map<int, Pipeline>& pipelines = *new std::map<int, Pipeline>;
     static std::mutex mutex;
 
     const std::lock_guard<std::mutex> lock(mutex);
-    const auto inserted = pipelines.try_emplace(pipe_id);
-    Pipeline& pipeline = inserted.first->second;
+    const auto [entry, is_new] = pipelines.try_emplace(pipe_id);
+    Pipeline& pipeline = entry->second;
 
-    if (inserted.second) {
+    if (is_new) {
         std::cerr
             << "SYCL device: "
             << pipeline.queue.get_device().get_info<sycl::info::device::name>()
@@ -124,8 +125,8 @@ void descend(Pipeline& pipeline, int distance) {
 }
 
 void vote(Pipeline& pipeline, int crowns, float ratio) {
-    for (const auto edges : pipeline.stages->descend.lists) {
-        vote(pipeline.queue, edges, crowns, ratio);
+    for (const std::span<Edge> edge_list : pipeline.stages->descend.edge_lists) {
+        vote(pipeline.queue, edge_list, crowns, ratio);
     }
 }
 
@@ -139,11 +140,11 @@ void search_centers(
         return;
     }
 
-    // The grids of a frame share their side, and the search runs as long as the longest one
+    // Every grid of a frame has the same side, and the search runs until the last grid is done
     const int side = grids[0].side;
     int iterations = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        iterations = std::max(iterations, grids[i].remaining);
+    for (const Grid& grid : std::span(grids, count)) {
+        iterations = std::max(iterations, grid.remaining);
     }
 
     auto& queue = pipeline.queue;
@@ -177,12 +178,12 @@ void download_edges(Pipeline& pipeline, std::uint32_t level, std::uint8_t* dst) 
 }
 
 std::size_t edge_count(Pipeline& pipeline, std::uint32_t level) {
-    return pipeline.stages->descend.lists[level].size();
+    return pipeline.stages->descend.edge_lists[level].size();
 }
 
 void download_edge_list(Pipeline& pipeline, std::uint32_t level, Edge* dst) {
-    const std::span<Edge> edges = pipeline.stages->descend.lists[level];
-    pipeline.queue.memcpy(dst, edges.data(), edges.size_bytes()).wait();
+    const std::span<Edge> edge_list = pipeline.stages->descend.edge_lists[level];
+    pipeline.queue.memcpy(dst, edge_list.data(), edge_list.size_bytes()).wait();
 }
 
 } // namespace portable

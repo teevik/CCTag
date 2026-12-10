@@ -77,7 +77,7 @@ void filter_columns(
     });
 }
 
-/// Filters along every row of the intermediate image
+/// Filters along every row of the first pass
 void filter_rows(
     sycl::queue& queue,
     const Plane<const float> in,
@@ -104,15 +104,15 @@ void filter_rows(
 } // namespace
 
 void Gradient::run(sycl::queue& queue, const Levels<std::uint8_t>& sources) {
-    for (std::size_t i = 0; i < sources.count(); ++i) {
+    for (std::size_t level = 0; level < sources.count(); ++level) {
         const Label label("gradient");
-        const Plane<std::uint8_t> source = sources[i];
-        const auto intermediate = Plane<float>{scratch.data(), source.width, source.height};
+        const Plane<std::uint8_t> source = sources[level];
+        const auto level_first_pass = Plane<float>{first_pass.data(), source.width, source.height};
 
-        filter_columns(queue, source, gauss, intermediate);
-        filter_rows(queue, intermediate, derivative, dx[i]);
-        filter_columns(queue, source, derivative, intermediate);
-        filter_rows(queue, intermediate, gauss, dy[i]);
+        filter_columns(queue, source, gauss, level_first_pass);
+        filter_rows(queue, level_first_pass, derivative, dx[level]);
+        filter_columns(queue, source, derivative, level_first_pass);
+        filter_rows(queue, level_first_pass, gauss, dy[level]);
     }
 }
 

@@ -62,18 +62,19 @@ constexpr Table second_table{{
 }};
 // clang-format on
 
-/// 255 if the pixel in row y, column x of `in` is an edge, a pixel equal to `edge`, that the table
-/// keeps, else 0
+/// `thinned_edge` if the pixel in row y, column x of `in` is an edge that `table` keeps, else 0.
+/// The edges of `in` are its pixels equal to `edge_value`
 template <typename T>
-std::uint8_t thinned(const Plane<const T> in, const T edge, const Table& table, int y, int x) {
+std::uint8_t
+thinned(const Plane<const T> in, const T edge_value, const Table& table, int y, int x) {
     const bool is_border = x == 0 || y == 0 || x == int(in.width) - 1 || y == int(in.height) - 1;
-    if (is_border || in[y, x] != edge) {
+    if (is_border || in[y, x] != edge_value) {
         return 0;
     }
 
-    const auto is_edge = [&](int y, int x) -> int { return in[y, x] == edge; };
+    const auto is_edge = [&](int y, int x) -> int { return in[y, x] == edge_value; };
 
-    const int neighbours = is_edge(y - 1, x)
+    const int edge_neighbours = is_edge(y - 1, x)
         | is_edge(y - 1, x + 1) << 1
         | is_edge(y, x + 1) << 2
         | is_edge(y + 1, x + 1) << 3
@@ -82,17 +83,17 @@ std::uint8_t thinned(const Plane<const T> in, const T edge, const Table& table, 
         | is_edge(y, x - 1) << 6
         | is_edge(y - 1, x - 1) << 7;
 
-    return table.keep[neighbours] ? 255 : 0;
+    return table.keep[edge_neighbours] ? thinned_edge : 0;
 }
 
 // Thins the strong pixels of `map` to lines one pixel wide, storing them in `edges`
 // Steps:
-// 1. Thin `map` into `temp` with the first table
-// 2. Thin `temp` into `edges` with the second table
+// 1. Thin `map` into `first_pass` with the first table
+// 2. Thin `first_pass` into `edges` with the second table
 void thin_level(
     sycl::queue& queue,
     const Plane<const Mark> map,
-    const Plane<std::uint8_t> temp,
+    const Plane<std::uint8_t> first_pass,
     const Plane<std::uint8_t> edges
 ) {
     const Label label("thin");
@@ -102,7 +103,7 @@ void thin_level(
     queue.parallel_for(pixels, [=](sycl::id<2> id) {
         const int y = id[0];
         const int x = id[1];
-        temp[y, x] = thinned(map, Mark::strong, first_table, y, x);
+        first_pass[y, x] = thinned(map, Mark::strong, first_table, y, x);
     });
 
     // Parallel for all pixels
@@ -110,16 +111,21 @@ void thin_level(
         const int y = id[0];
         const int x = id[1];
         edges[y, x] =
-            thinned(Plane<const std::uint8_t>(temp), std::uint8_t(255), second_table, y, x);
+            thinned(Plane<const std::uint8_t>(first_pass), thinned_edge, second_table, y, x);
     });
 }
 
 } // namespace
 
 void Thin::run(sycl::queue& queue, const Levels<Mark>& map) {
-    for (std::size_t i = 0; i < map.count(); ++i) {
-        const Plane<std::uint8_t> temp{scratch.data(), map[i].width, map[i].height};
-        thin_level(queue, map[i], temp, edges[i]);
+    for (std::size_t level = 0; level < map.count(); ++level) {
+        const Plane<Mark> level_map = map[level];
+        const Plane<std::uint8_t> level_first_pass{
+            first_pass.data(),
+            level_map.width,
+            level_map.height
+        };
+        thin_level(queue, level_map, level_first_pass, edges[level]);
     }
 }
 

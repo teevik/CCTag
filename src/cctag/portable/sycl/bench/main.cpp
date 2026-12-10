@@ -143,9 +143,9 @@ int main(int argc, char** argv) {
         {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
     };
     const auto nothing = [](sycl::interop_handle&) {};
-    // An empty operation that runs after an event of the other queue
-    const auto mark = [&](sycl::queue& on, const sycl::event& after) {
-        return on.submit([&](sycl::handler& handler) {
+    // An empty operation on `on_queue` that runs after an event of the other queue
+    const auto mark = [&](sycl::queue& on_queue, const sycl::event& after) {
+        return on_queue.submit([&](sycl::handler& handler) {
             handler.depends_on(after);
             handler.AdaptiveCpp_enqueue_custom_operation(nothing);
         });
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
     cctag::portable::Thin thin(queue, shapes);
     cctag::portable::Descend descend(queue, shapes);
     cctag::portable::Center center(queue);
-    const bool after_thin = stage == Stage::descend || stage == Stage::vote;
+    const bool runs_after_thin = stage == Stage::descend || stage == Stage::vote;
 
     // The stages before the timed one, as run() does
     pyramid.upload(queue, image.data);
@@ -167,14 +167,14 @@ int main(int argc, char** argv) {
     if (stage == Stage::suppress
         || stage == Stage::hysteresis
         || stage == Stage::thin
-        || after_thin) {
+        || runs_after_thin) {
         gradient.run(queue, pyramid.sources);
     }
-    if (stage == Stage::thin || after_thin) {
+    if (stage == Stage::thin || runs_after_thin) {
         suppress.run(queue, gradient.dx, gradient.dy, canny_low, canny_high);
         cctag::portable::hysteresis(queue, suppress.map, suppress.parent);
     }
-    if (after_thin) {
+    if (runs_after_thin) {
         thin.run(queue, suppress.map);
     }
     if (stage == Stage::vote) {
@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
     center.searches.upload(searches);
 
     // The timed stage on every level, as run() does
-    const auto call = [&] {
+    const auto run_stage = [&] {
         switch (stage) {
             case Stage::pyramid:
                 pyramid.run(queue);
@@ -223,8 +223,8 @@ int main(int argc, char** argv) {
                 descend.run(queue, thin.edges, gradient.dx, gradient.dy, descend_distance);
                 break;
             case Stage::vote:
-                for (const auto edges : descend.lists) {
-                    cctag::portable::vote(queue, edges, crowns, vote_ratio);
+                for (const auto edge_list : descend.edge_lists) {
+                    cctag::portable::vote(queue, edge_list, crowns, vote_ratio);
                 }
                 break;
             case Stage::center:
@@ -237,7 +237,7 @@ int main(int argc, char** argv) {
 
     // Time per call. Device time is from the first launch starting to the last one finishing, so it
     // includes the gaps between launches
-    std::vector<double> ns;
+    std::vector<double> host_ns;
     std::vector<double> device_ns;
     for (std::size_t sample = 0; sample < warmup + samples; ++sample) {
         queue.wait();
@@ -245,8 +245,8 @@ int main(int argc, char** argv) {
 
         auto begin = clock.AdaptiveCpp_enqueue_custom_operation(nothing);
         mark(queue, begin);
-        for (std::size_t k = 0; k < batch; ++k) {
-            call();
+        for (std::size_t call = 0; call < batch; ++call) {
+            run_stage();
         }
         auto end = mark(clock, queue.AdaptiveCpp_enqueue_custom_operation(nothing));
         end.wait();
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
             - begin.get_profiling_info<sycl::info::event_profiling::command_end>();
 
         if (sample >= warmup) {
-            ns.push_back(elapsed.count() / batch);
+            host_ns.push_back(elapsed.count() / batch);
             device_ns.push_back(double(device_elapsed) / batch);
         }
     }
@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         std::sort(values.begin(), values.end());
         return std::pair{values[(values.size() + 1) / 2 - 1], values.front()};
     };
-    const auto [median_ns, min_ns] = median_and_min(ns);
+    const auto [median_ns, min_ns] = median_and_min(host_ns);
     const auto [device_median_ns, device_min_ns] = median_and_min(device_ns);
 
     const std::string candidates =
@@ -304,9 +304,9 @@ int main(int argc, char** argv) {
                }.dump()
             << "\n";
 
-        for (std::size_t i = 0; i < ns.size(); ++i) {
+        for (std::size_t i = 0; i < host_ns.size(); ++i) {
             out
-                << Json{{"type", "sample"}, {"sample", i}, {"ns", ns[i]}, {"device_ns", device_ns[i]}}
+                << Json{{"type", "sample"}, {"sample", i}, {"ns", host_ns[i]}, {"device_ns", device_ns[i]}}
                        .dump()
                 << "\n";
         }

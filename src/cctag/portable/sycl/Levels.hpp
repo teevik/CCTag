@@ -18,7 +18,7 @@
 namespace cctag {
 namespace portable {
 
-/// A view of image with given width and height in contiguous buffer
+/// A view of an image that lies row by row in one buffer
 template <typename T>
 struct Plane {
     T* data;
@@ -35,9 +35,9 @@ struct Plane {
         return data[std::size_t(y) * width + x];
     }
 
-    /// The pixel at index i in scan order
-    T& operator[](std::size_t i) const {
-        return data[i];
+    /// The pixel at an index in scan order
+    T& operator[](std::size_t index) const {
+        return data[index];
     }
 
     /// The number of pixels
@@ -66,16 +66,17 @@ class DeviceArray {
         return items;
     }
 
-    /// Makes room for `size` items. Growing loses the items
+    /// Makes room for at least `size` items. Growing throws away the items it held
     void reserve(std::size_t size) {
-        if (size > room) {
+        if (size > capacity) {
             release();
             items = sycl::malloc_device<T>(size, queue);
-            room = size;
+            capacity = size;
         }
     }
 
-    /// Copies `host` to the start of the array, growing it first if needed
+    /// Copies `host` to the start of the array, growing it first if needed. Does not wait, so
+    /// `host` has to outlive the copy
     void upload(std::span<const T> host) {
         reserve(host.size());
         queue.memcpy(items, host.data(), host.size_bytes());
@@ -87,19 +88,19 @@ class DeviceArray {
     }
 
   private:
-    // Waits, since a kernel can still use the memory
+    // Waits for the queue first, since a running kernel may still use the memory
     void release() {
         if (items != nullptr) {
             queue.wait();
             sycl::free(items, queue);
             items = nullptr;
-            room = 0;
+            capacity = 0;
         }
     }
 
     sycl::queue queue;
     T* items = nullptr;
-    std::size_t room = 0;
+    std::size_t capacity = 0;
 };
 
 /// The width and height of an image
@@ -119,24 +120,27 @@ struct Shape {
 inline std::vector<Shape>
 pyramid_shapes(std::uint32_t width, std::uint32_t height, std::uint32_t count) {
     std::vector<Shape> shapes;
-    for (std::uint32_t i = 0; i < count; ++i, width /= 2, height /= 2) {
+    for (std::uint32_t level = 0; level < count; ++level) {
         shapes.push_back({width, height});
+        width /= 2;
+        height /= 2;
     }
     return shapes;
 }
 
-/// One image per pyramid level in device memory. They are one buffer with every level one after
-/// another, so a kernel can run on the whole frame
+/// One image per pyramid level, in device memory. The levels lie one after another in a single
+/// buffer, so one kernel can run over every level of the frame. A frame index is the index of a
+/// pixel in that buffer
 template <typename T>
 class Levels {
   public:
     /// Images of the given shapes, level 0 first
     Levels(sycl::queue& queue, std::span<const Shape> shapes) :
-        buffer(queue, pixels_of(shapes)) {
-        T* first = buffer.data();
+        buffer(queue, total_pixels(shapes)) {
+        T* level_start = buffer.data();
         for (const Shape shape : shapes) {
-            planes.push_back({first, shape.width, shape.height});
-            first += shape.size();
+            planes.push_back({level_start, shape.width, shape.height});
+            level_start += shape.size();
         }
     }
 
@@ -150,21 +154,23 @@ class Levels {
         return planes.size();
     }
 
-    /// The frame index of the first pixel of a level, its index in the whole buffer
-    std::uint32_t first(std::size_t level) const {
+    /// The frame index of the first pixel of a level
+    std::uint32_t first_index(std::size_t level) const {
         return planes[level].data - buffer.data();
     }
 
-    /// The whole buffer, and the pixels of every level together
+    /// The whole buffer, starting with level 0
     T* data() const {
         return buffer.data();
     }
+
+    /// The number of pixels of all levels together
     std::size_t size() const {
         return planes.back().data + planes.back().size() - buffer.data();
     }
 
   private:
-    static std::size_t pixels_of(std::span<const Shape> shapes) {
+    static std::size_t total_pixels(std::span<const Shape> shapes) {
         std::size_t pixels = 0;
         for (const Shape shape : shapes) {
             pixels += shape.size();

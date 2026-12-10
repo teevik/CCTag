@@ -45,8 +45,8 @@ void Pyramid::upload(sycl::queue& queue, const std::uint8_t* image) {
 }
 
 void Pyramid::run(sycl::queue& queue) {
-    for (std::size_t i = 1; i < sources.count(); ++i) {
-        downsample(queue, sources[i - 1], sources[i]);
+    for (std::size_t level = 1; level < sources.count(); ++level) {
+        downsample(queue, sources[level - 1], sources[level]);
     }
 }
 

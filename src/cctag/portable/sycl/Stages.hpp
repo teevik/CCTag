@@ -19,7 +19,7 @@
 #include <span>
 #include <vector>
 
-// A stage owns the device memory of what it makes, and takes what it reads as arguments. It is
+// Every stage owns the device memory of its output, and takes its input as arguments. A stage is
 // built for frames of one size, given as the shapes of the pyramid levels
 
 namespace cctag {
@@ -47,19 +47,21 @@ struct Gradient {
     Gradient(sycl::queue& queue, std::span<const Shape> shapes) :
         dx(queue, shapes),
         dy(queue, shapes),
-        scratch(queue, shapes[0].size()) {}
+        first_pass(queue, shapes[0].size()) {}
 
     void run(sycl::queue& queue, const Levels<std::uint8_t>& sources);
 
   private:
-    /// The image between the two filters, the size of level 0
-    DeviceArray<float> scratch;
+    /// The image after the column filter, before the row filter. As large as level 0, so every
+    /// level fits
+    DeviceArray<float> first_pass;
 };
 
 /// 03: Canny non-maximum suppression and double thresholding
 struct Suppress {
     Levels<Mark> map;
-    /// The union-find forest of hysteresis, where every weak and strong pixel is its own root
+    /// The union-find forest of hysteresis: the frame index of the parent of every pixel. Suppress
+    /// makes every weak and strong pixel its own root
     Levels<std::int32_t> parent;
 
     Suppress(sycl::queue& queue, std::span<const Shape> shapes) :
@@ -77,27 +79,29 @@ struct Suppress {
 /// 04: Canny hysteresis on every level of the frame at once. Overwrites the map and the forest
 void hysteresis(sycl::queue& queue, Levels<Mark>& map, Levels<std::int32_t>& parent);
 
+/// The value of an edge pixel in `Thin::edges`. Every other pixel is 0
+constexpr std::uint8_t thinned_edge = 255;
+
 /// 05: Thins the edges of every level to lines one pixel wide
 struct Thin {
-    /// 255 on the thinned edges, else 0
     Levels<std::uint8_t> edges;
 
     Thin(sycl::queue& queue, std::span<const Shape> shapes) :
         edges(queue, shapes),
-        scratch(queue, shapes[0].size()) {}
+        first_pass(queue, shapes[0].size()) {}
 
     void run(sycl::queue& queue, const Levels<Mark>& map);
 
   private:
-    /// The image between the two passes, the size of level 0
-    DeviceArray<std::uint8_t> scratch;
+    /// The image between the two passes. As large as level 0, so every level fits
+    DeviceArray<std::uint8_t> first_pass;
 };
 
 /// 06: Lists the edges of every level, and links each to the first edges against and along its
 /// gradient
 struct Descend {
-    /// The edges of each level, in device memory
-    std::vector<std::span<Edge>> lists;
+    /// The list of edges of each level, in device memory
+    std::vector<std::span<Edge>> edge_lists;
 
     Descend(sycl::queue& queue, std::span<const Shape> shapes);
 
@@ -110,24 +114,27 @@ struct Descend {
         int distance);
 
   private:
-    /// The number of each thinned edge in the level's list of edges
-    Levels<std::int32_t> numbers;
-    /// The number of the first edge of each row, an image one pixel wide
-    Levels<std::int32_t> rows;
-    /// The edges before each cell in its row, an image with a pixel per cell
-    Levels<std::int32_t> cells;
-    /// The edges of every level, one level after another. Grows to the most a frame has had
-    DeviceArray<Edge> edge_list;
+    /// For every edge pixel, its number in the list of edges of its level
+    Levels<std::int32_t> edge_numbers;
+    /// How many edges a level has before each row, as an image one pixel wide
+    Levels<std::int32_t> edges_before_row;
+    /// How many edges a row has before each cell, as an image with a pixel per cell
+    Levels<std::int32_t> edges_before_cell;
+    /// The memory behind `edge_lists`, one level after another. Grows to the most edges a frame has
+    /// had
+    DeviceArray<Edge> all_edges;
 };
 
 /// 07: Every edge of a level follows its links across the crowns and votes for the edge it ends on
-void vote(sycl::queue& queue, std::span<Edge> edges, int crowns, float ratio);
+void vote(sycl::queue& queue, std::span<Edge> edge_list, int crowns, float ratio);
 
 /// 08: Searches the imaged center of the candidates of a frame. Its memory grows to the most
 /// candidates a frame has had
 struct Center {
-    /// The inputs and the grids of the candidates, which the caller copies to and from the device
+    /// What the search of each candidate needs. The caller uploads them
     DeviceArray<CenterSearch> searches;
+    /// The grid of each candidate. The caller uploads the first grids and downloads the narrowed
+    /// ones
     DeviceArray<Grid> grids;
 
     explicit Center(sycl::queue& queue) :
@@ -135,10 +142,14 @@ struct Center {
         grids(queue),
         costs(queue) {}
 
-    /// Searches the first `count` candidates on `image`. The grids have `side` points a side, and
-    /// `iterations` is the most a candidate takes
+    /// Searches the first `candidate_count` candidates on `image`. Every grid has `side` points
+    /// along a side, and `iterations` is the most iterations any candidate needs
     void
-    run(sycl::queue& queue, Plane<const std::uint8_t> image, int count, int side, int iterations);
+    run(sycl::queue& queue,
+        Plane<const std::uint8_t> image,
+        int candidate_count,
+        int side,
+        int iterations);
 
   private:
     /// The cost of every point of every grid
