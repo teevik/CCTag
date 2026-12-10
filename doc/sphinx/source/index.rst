@@ -11,6 +11,7 @@ An example of three different CCTag markers with three crowns.
 Each marker can be uniquely identified thanks to the thickness of each crown, which encodes the information of the marker, typically a unique ID.
 
 The implementation is done in both CPU and GPU (Cuda-enabled cards).
+A portable implementation in SYCL runs on the CPU and on NVIDIA GPUs from the same build (see :ref:`Building and running with SYCL`).
 The GPU implementation can reach real-time performances on full HD images.
 
 
@@ -56,6 +57,13 @@ Moreover, the video shows that the proposed method allows detecting the marker e
 
    api/usage
    api/api
+
+.. toctree::
+   :maxdepth: 2
+   :hidden:
+   :caption: SYCL
+
+   sycl/sycl
 
 .. toctree::
    :maxdepth: 2

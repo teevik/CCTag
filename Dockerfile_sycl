@@ -1,0 +1,63 @@
+ARG CUDA_TAG=12.8.1
+FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04
+LABEL maintainer="AliceVision Team alicevision@googlegroups.com"
+
+# CCTag with the SYCL implementation, on AdaptiveCpp with the OpenMP backend for the CPU and the
+# CUDA backend for NVIDIA GPUs. LLVM comes from Ubuntu, the CUDA toolkit from the base image.
+#
+# docker build --tag cctag:sycl -f Dockerfile_sycl .
+#
+# On the CPU:
+# docker run -it cctag:sycl
+# On an NVIDIA GPU, with the NVIDIA Container Toolkit (https://docs.nvidia.com/datacenter/cloud-native/):
+# docker run -it --gpus all cctag:sycl
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        git \
+        ca-certificates \
+        python3 \
+        llvm-20-dev \
+        clang-20 \
+        libclang-20-dev \
+        libclang-cpp20-dev \
+        lld-20 \
+        libomp-20-dev \
+        libboost-date-time-dev \
+        libboost-filesystem-dev \
+        libboost-program-options-dev \
+        libboost-serialization-dev \
+        libboost-stacktrace-dev \
+        libboost-test-dev \
+        libboost-timer-dev \
+        libeigen3-dev \
+        libopencv-dev \
+        libtbb-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG ACPP_VERSION=v25.10.0
+RUN git clone --depth 1 --branch ${ACPP_VERSION} https://github.com/AdaptiveCpp/AdaptiveCpp /tmp/acpp && \
+    cmake -S /tmp/acpp -B /tmp/acpp/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/opt/acpp \
+        -DLLVM_DIR=/usr/lib/llvm-20/lib/cmake/llvm \
+        -DCLANG_EXECUTABLE_PATH=/usr/bin/clang++-20 \
+        -DWITH_CUDA_BACKEND=ON -DCUDAToolkit_ROOT=/usr/local/cuda \
+        -DWITH_OPENCL_BACKEND=OFF -DWITH_LEVEL_ZERO_BACKEND=OFF -DWITH_ROCM_BACKEND=OFF && \
+    cmake --build /tmp/acpp/build -j$(nproc) && \
+    cmake --install /tmp/acpp/build && \
+    rm -rf /tmp/acpp
+ENV PATH=/opt/acpp/bin:${PATH}
+
+COPY . /opt/cctag
+RUN cmake -S /opt/cctag -B /tmp/cctag-build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCCTAG_WITH_CUDA=OFF \
+        -DCCTAG_WITH_SYCL=ON \
+        -DAdaptiveCpp_DIR=/opt/acpp/lib/cmake/AdaptiveCpp && \
+    cmake --build /tmp/cctag-build -j$(nproc) && \
+    cmake --install /tmp/cctag-build && \
+    ldconfig && \
+    rm -rf /tmp/cctag-build
+WORKDIR /opt/cctag
